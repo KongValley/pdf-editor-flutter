@@ -166,7 +166,11 @@ class _ThumbnailsSidebarState extends State<ThumbnailsSidebar> {
       child: Container(
         width: widget.width,
         decoration: BoxDecoration(
-          border: Border(right: BorderSide(color: c.border)),
+          border: Border(
+            right: BorderSide(
+              color: AppTheme.panelEdgeColor(c, controller.isDarkMode),
+            ),
+          ),
         ),
         child: Column(
           children: [
@@ -198,7 +202,7 @@ class _ThumbnailsSidebarState extends State<ThumbnailsSidebar> {
                           ),
                           decoration: BoxDecoration(
                             color: c.accentSoft,
-                            borderRadius: BorderRadius.circular(10),
+                            borderRadius: BorderRadius.circular(999),
                           ),
                           child: Text(
                             '已选 $selectedCount',

@@ -65,7 +65,7 @@ class DesktopDialogHeader extends StatelessWidget {
           height: 36,
           decoration: BoxDecoration(
             color: bg,
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(AppTheme.controlRadius),
           ),
           child: Icon(icon, size: 19, color: fg),
         ),
@@ -372,7 +372,7 @@ class DesktopSegmentedControl<T> extends StatelessWidget {
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
         color: c.subtleFill,
-        borderRadius: BorderRadius.circular(9),
+        borderRadius: BorderRadius.circular(AppTheme.controlRadius),
         border: Border.all(color: c.border),
       ),
       child: Row(

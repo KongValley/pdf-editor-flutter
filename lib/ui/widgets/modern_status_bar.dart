@@ -121,12 +121,16 @@ class _ModernStatusBarState extends State<ModernStatusBar> {
     final zoomPct = (ctrl.scale * 100).round();
 
     return Material(
-      color: c.surfaceBg,
+      color: c.shellBg,
       child: Container(
         height: ModernStatusBar.height,
         padding: const EdgeInsets.symmetric(horizontal: 10),
         decoration: BoxDecoration(
-          border: Border(top: BorderSide(color: c.border)),
+          border: Border(
+            top: BorderSide(
+              color: AppTheme.panelEdgeColor(c, ctrl.isDarkMode),
+            ),
+          ),
         ),
         child: LayoutBuilder(
           builder: (context, constraints) {
@@ -205,7 +209,7 @@ class _ModernStatusBarState extends State<ModernStatusBar> {
                                 AnimatedContainer(
                               duration: const Duration(milliseconds: 100),
                               decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(10),
+                                borderRadius: BorderRadius.circular(999),
                                 border: Border.all(
                                   color: hovered
                                       ? const Color(0xFFDC2626)
@@ -313,7 +317,8 @@ class _ModernStatusBarState extends State<ModernStatusBar> {
                               padding: const EdgeInsets.all(2),
                               decoration: BoxDecoration(
                                 color: c.subtleFill,
-                                borderRadius: BorderRadius.circular(8),
+                                borderRadius:
+                                    BorderRadius.circular(AppTheme.controlRadius),
                                 border: Border.all(color: c.border),
                               ),
                               child: Row(
@@ -625,7 +630,7 @@ class _StatusChip extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
         color: bg,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(999),
       ),
       child: Text(
         label,

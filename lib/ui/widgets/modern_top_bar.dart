@@ -56,12 +56,16 @@ class ModernTopBar extends StatelessWidget {
         onToggleRightPanel ?? () => controller.toggleRightPanel();
 
     return Material(
-      color: c.surfaceBg,
+      color: c.shellBg,
       child: Container(
         height: height,
         padding: const EdgeInsets.symmetric(horizontal: 8),
         decoration: BoxDecoration(
-          border: Border(bottom: BorderSide(color: c.border)),
+          border: Border(
+            bottom: BorderSide(
+              color: AppTheme.panelEdgeColor(c, controller.isDarkMode),
+            ),
+          ),
         ),
         child: LayoutBuilder(
           builder: (context, constraints) {

@@ -232,12 +232,12 @@ class _FloatingToolDockState extends State<FloatingToolDock> {
               children: [
                 // 单一持久化外胶囊：收缩 / 展开时平滑形变宽高并交叉淡入淡出
                 Material(
-                  elevation: 6,
-                  shadowColor: Colors.black.withValues(alpha: 0.18),
+                  elevation: 0,
+                  shadowColor: Colors.black.withValues(alpha: 0.16),
                   color: c.elevatedBg.withValues(alpha: 0.96),
                   clipBehavior: Clip.antiAlias,
                   shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: BorderRadius.circular(AppTheme.panelRadius),
                     side: BorderSide(color: c.border),
                   ),
                   child: AnimatedSize(
@@ -620,11 +620,11 @@ class _FloatingToolDockState extends State<FloatingToolDock> {
       key: const ValueKey('dock_subbar'),
       padding: const EdgeInsets.only(top: 6),
       child: Material(
-        elevation: 4,
-        shadowColor: Colors.black.withValues(alpha: 0.14),
+        elevation: 0,
+        shadowColor: Colors.black.withValues(alpha: 0.12),
         color: c.elevatedBg.withValues(alpha: 0.96),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(AppTheme.panelRadius),
           side: BorderSide(color: c.border),
         ),
         child: Padding(

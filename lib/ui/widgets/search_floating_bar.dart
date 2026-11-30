@@ -121,11 +121,11 @@ class _SearchFloatingBarState extends State<SearchFloatingBar> {
             : widget.maxWidth;
         final width = effectiveMax.clamp(220.0, widget.maxWidth);
         return Material(
-          elevation: 6,
-          shadowColor: Colors.black.withValues(alpha: 0.2),
+          elevation: 0,
+          shadowColor: Colors.black.withValues(alpha: 0.16),
           color: c.elevatedBg,
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(AppTheme.panelRadius),
             side: BorderSide(color: c.border),
           ),
           child: Container(

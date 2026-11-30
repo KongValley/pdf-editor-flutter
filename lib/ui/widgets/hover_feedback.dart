@@ -103,7 +103,7 @@ class DesktopHoverContainer extends StatefulWidget {
     this.minWidth,
     this.minHeight,
     this.padding = EdgeInsets.zero,
-    this.borderRadius = 7.0,
+    this.borderRadius = AppTheme.controlRadius,
     this.baseColor = Colors.transparent,
     this.hoverColor,
     this.pressedColor,
@@ -317,7 +317,7 @@ class DesktopHoverDropdownShell extends StatelessWidget {
     super.key,
     required this.child,
     this.padding = const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-    this.borderRadius = 6.0,
+    this.borderRadius = AppTheme.controlRadius,
   });
 
   final Widget child;

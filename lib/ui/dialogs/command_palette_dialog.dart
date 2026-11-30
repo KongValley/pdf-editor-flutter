@@ -146,7 +146,7 @@ class _CommandPaletteDialogState extends State<CommandPaletteDialog> {
       shadowColor: Colors.black.withValues(alpha: 0.28),
       insetPadding: const EdgeInsets.all(24),
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(AppTheme.panelRadius),
         side: BorderSide(color: c.border),
       ),
       clipBehavior: Clip.antiAlias,

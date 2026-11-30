@@ -35,7 +35,11 @@ class RightInspector extends StatelessWidget {
       child: Container(
         width: width,
         decoration: BoxDecoration(
-          border: Border(left: BorderSide(color: c.border)),
+          border: Border(
+            left: BorderSide(
+              color: AppTheme.panelEdgeColor(c, controller.isDarkMode),
+            ),
+          ),
         ),
         child: Column(
           children: [
@@ -244,7 +248,7 @@ class _PropertiesTabState extends State<_PropertiesTab> {
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
               color: c.accentSoft.withValues(alpha: 0.65),
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(AppTheme.panelRadius),
               border: Border.all(color: c.accent.withValues(alpha: 0.3)),
             ),
             child: Column(
@@ -312,7 +316,7 @@ class _PropertiesTabState extends State<_PropertiesTab> {
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
             color: c.subtleFill,
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(AppTheme.panelRadius),
             border: Border.all(color: c.border),
           ),
           child: Column(
@@ -393,7 +397,7 @@ class _PropertiesTabState extends State<_PropertiesTab> {
           padding: const EdgeInsets.all(10),
           decoration: BoxDecoration(
             color: c.subtleFill.withValues(alpha: 0.65),
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(AppTheme.controlRadius),
             border: Border.all(color: c.border.withValues(alpha: 0.7)),
           ),
           child: Row(

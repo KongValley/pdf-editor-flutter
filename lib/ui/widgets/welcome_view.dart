@@ -49,7 +49,7 @@ class WelcomeView extends StatelessWidget {
                   height: 46,
                   decoration: BoxDecoration(
                     color: c.accentSoft,
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(AppTheme.panelRadius),
                   ),
                   child: Icon(
                     Icons.picture_as_pdf_rounded,
@@ -87,7 +87,7 @@ class WelcomeView extends StatelessWidget {
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
               decoration: BoxDecoration(
                 color: c.subtleFill,
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(AppTheme.panelRadius),
                 border: Border.all(color: c.border),
               ),
               child: Row(
@@ -119,7 +119,7 @@ class WelcomeView extends StatelessWidget {
               style: FilledButton.styleFrom(
                 padding: const EdgeInsets.symmetric(vertical: 14),
                 shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(9),
+                    borderRadius: BorderRadius.circular(AppTheme.controlRadius),
                 ),
               ),
             ),
@@ -144,7 +144,7 @@ class WelcomeView extends StatelessWidget {
                     style: OutlinedButton.styleFrom(
                       padding: const EdgeInsets.symmetric(vertical: 14),
                       shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(9),
+                      borderRadius: BorderRadius.circular(AppTheme.controlRadius),
                       ),
                     ),
                   ),
@@ -158,7 +158,7 @@ class WelcomeView extends StatelessWidget {
                     style: OutlinedButton.styleFrom(
                       padding: const EdgeInsets.symmetric(vertical: 14),
                       shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(9),
+                      borderRadius: BorderRadius.circular(AppTheme.controlRadius),
                       ),
                     ),
                   ),
@@ -221,7 +221,7 @@ class WelcomeView extends StatelessWidget {
                     return DesktopHoverContainer(
                       enabled: exists,
                       onTap: exists ? () => onOpenPath(item.path) : null,
-                      borderRadius: 8,
+                      borderRadius: AppTheme.controlRadius,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 10,
                         vertical: 8,
@@ -316,13 +316,21 @@ class WelcomeView extends StatelessWidget {
                 padding: EdgeInsets.all(cardPadding),
                 decoration: BoxDecoration(
                   color: c.surfaceBg,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: c.border),
+                  borderRadius: BorderRadius.circular(AppTheme.cardRadius),
+                  border: Border.all(
+                    color: c.border,
+                    width: AppTheme.cardBorderWidth,
+                  ),
                   boxShadow: [
                     BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.06),
-                      blurRadius: 24,
-                      offset: const Offset(0, 8),
+                      color: c.accent.withValues(alpha: 0.08),
+                      blurRadius: 28,
+                      offset: const Offset(0, 10),
+                    ),
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.04),
+                      blurRadius: 8,
+                      offset: const Offset(0, 2),
                     ),
                   ],
                 ),

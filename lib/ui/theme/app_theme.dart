@@ -75,31 +75,31 @@ class AppColors extends ThemeExtension<AppColors> {
   }
 
   static const light = AppColors(
-    shellBg: Color(0xFFF3F4F6),
+    shellBg: Color(0xFFF4F8FF),
     surfaceBg: Color(0xFFFFFFFF),
-    canvasBg: Color(0xFFECEEF2),
+    canvasBg: Color(0xFFE7F0FC),
     elevatedBg: Color(0xFFFFFFFF),
-    border: Color(0xFFE2E5EC),
-    mutedText: Color(0xFF5B6373),
-    subtleFill: Color(0xFFF3F5F8),
-    hoverFill: Color(0xFFEEF2FF),
-    hoverBorder: Color(0xFFA5B4FC),
-    accent: Color(0xFF4F46E5),
-    accentSoft: Color(0xFFEEF2FF),
+    border: Color(0xFFD2E0F5),
+    mutedText: Color(0xFF4E6284),
+    subtleFill: Color(0xFFF6F9FF),
+    hoverFill: Color(0xFFE7F0FC),
+    hoverBorder: Color(0xFF9BB2D6),
+    accent: Color(0xFF1D63EB),
+    accentSoft: Color(0xFFE3EEFF),
   );
 
   static const dark = AppColors(
-    shellBg: Color(0xFF0E1015),
-    surfaceBg: Color(0xFF141720),
-    canvasBg: Color(0xFF090B0F),
-    elevatedBg: Color(0xFF1B1F2B),
-    border: Color(0xFF252A38),
-    mutedText: Color(0xFF8E9AB0),
-    subtleFill: Color(0xFF1B1F2B),
-    hoverFill: Color(0xFF23293B),
-    hoverBorder: Color(0xFF818CF8),
-    accent: Color(0xFF818CF8),
-    accentSoft: Color(0xFF23224A),
+    shellBg: Color(0xFF0A1220),
+    surfaceBg: Color(0xFF111C30),
+    canvasBg: Color(0xFF0A1220),
+    elevatedBg: Color(0xFF16243C),
+    border: Color(0xFF233657),
+    mutedText: Color(0xFF9BB0D1),
+    subtleFill: Color(0xFF132036),
+    hoverFill: Color(0xFF17253D),
+    hoverBorder: Color(0xFF476089),
+    accent: Color(0xFF60A5FA),
+    accentSoft: Color(0xFF173A75),
   );
 }
 
@@ -218,14 +218,30 @@ class AppTheme {
   static const Color danger = Color(0xFFDC2626);
   static const Color warning = Color(0xFFD97706);
 
+  /// 与 timmer-flutter 对齐的统一视觉配方。
+  static const double cardRadius = 18;
+  static const double panelRadius = 14;
+  static const double controlRadius = 8;
+  static const double inputRadius = 14;
+  static const double cardBorderWidth = 1;
+
+  /// 停靠面板与画布之间的层次色：比普通边框略深，避免浅蓝底上边界消失。
+  static Color panelEdgeColor(AppColors colors, bool dark) => dark
+      ? const Color(0xFF2C4470)
+      : Color.alphaBlend(
+          const Color(0xFF0F1F3D).withValues(alpha: 0.10),
+          colors.border,
+        );
+
   static ThemeData build(bool dark) {
     final ext = dark ? AppColors.dark : AppColors.light;
     final brightness = dark ? Brightness.dark : Brightness.light;
-    final onSurface = dark ? const Color(0xFFF1F5F9) : const Color(0xFF111827);
-    final onPrimary = dark ? const Color(0xFF0B0E17) : Colors.white;
-    final accentHover = dark ? const Color(0xFFA5B4FC) : const Color(0xFF4338CA);
+    final onSurface = dark ? const Color(0xFFF1F5FB) : const Color(0xFF0F1F3D);
+    final onPrimary = dark ? const Color(0xFF06204A) : Colors.white;
+    final accentHover =
+        dark ? const Color(0xFF93C5FD) : const Color(0xFF1557D6);
     final accentPressed =
-        dark ? const Color(0xFF6366F1) : const Color(0xFF3730A3);
+        dark ? const Color(0xFF3B82F6) : const Color(0xFF134BB8);
 
     final colorScheme = ColorScheme.fromSeed(
       seedColor: ext.accent,
@@ -263,6 +279,64 @@ class AppTheme {
       canvasColor: ext.elevatedBg,
       cardColor: ext.surfaceBg,
       dividerColor: ext.border,
+      cardTheme: CardThemeData(
+        elevation: 0,
+        margin: EdgeInsets.zero,
+        color: ext.surfaceBg,
+        surfaceTintColor: Colors.transparent,
+        shadowColor: Colors.black.withValues(alpha: dark ? 0.42 : 0.10),
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(cardRadius),
+          side: BorderSide(color: ext.border),
+        ),
+      ),
+      appBarTheme: AppBarTheme(
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        backgroundColor: ext.shellBg,
+        foregroundColor: onSurface,
+        surfaceTintColor: Colors.transparent,
+        centerTitle: false,
+        titleTextStyle: TextStyle(
+          fontFamily: 'Microsoft YaHei UI',
+          fontSize: AppTypography.display,
+          fontWeight: FontWeight.w700,
+          color: onSurface,
+        ),
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        backgroundColor: ext.surfaceBg,
+        surfaceTintColor: Colors.transparent,
+        indicatorColor: ext.accentSoft,
+        iconTheme: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return IconThemeData(
+            color: selected ? ext.accent : ext.mutedText,
+          );
+        }),
+        labelTextStyle: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return TextStyle(
+            fontSize: AppTypography.caption,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            color: selected ? ext.accent : ext.mutedText,
+          );
+        }),
+      ),
+      snackBarTheme: SnackBarThemeData(
+        backgroundColor: dark ? const Color(0xFF1A2D4D) : const Color(0xFF0F2752),
+        contentTextStyle: TextStyle(
+          fontSize: AppTypography.body,
+          color: dark ? const Color(0xFFF1F5FB) : Colors.white,
+        ),
+        actionTextColor: dark ? const Color(0xFF60A5FA) : const Color(0xFF7DD3FC),
+        behavior: SnackBarBehavior.floating,
+        elevation: 8,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(controlRadius),
+        ),
+      ),
       splashFactory: NoSplash.splashFactory,
       splashColor: Colors.transparent,
       tooltipTheme: TooltipThemeData(
@@ -655,7 +729,7 @@ class AppTheme {
         elevation: 18,
         shadowColor: Colors.black.withValues(alpha: dark ? 0.58 : 0.18),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(panelRadius),
           side: BorderSide(color: ext.border),
         ),
         titleTextStyle: TextStyle(
@@ -678,7 +752,7 @@ class AppTheme {
         menuPadding: const EdgeInsets.symmetric(vertical: 5),
         enableFeedback: false,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(panelRadius),
           side: BorderSide(color: ext.border),
         ),
         textStyle: TextStyle(
@@ -734,7 +808,7 @@ class AppTheme {
       inputDecorationTheme: InputDecorationTheme(
         visualDensity: VisualDensity.standard,
         filled: true,
-        fillColor: ext.subtleFill.withValues(alpha: dark ? 0.68 : 0.72),
+        fillColor: ext.subtleFill,
         hoverColor: ext.hoverFill.withValues(alpha: dark ? 0.35 : 0.5),
         labelStyle: TextStyle(
           fontSize: AppTypography.body,
@@ -755,26 +829,26 @@ class AppTheme {
           color: danger,
         ),
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(inputRadius),
           borderSide: BorderSide(color: ext.border),
         ),
         enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(inputRadius),
           borderSide: BorderSide(color: ext.border),
         ),
         focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(inputRadius),
           borderSide: BorderSide(color: ext.accent, width: 1.5),
         ),
         errorBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(inputRadius),
           borderSide: const BorderSide(color: danger),
         ),
         focusedErrorBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(inputRadius),
           borderSide: const BorderSide(color: danger, width: 1.5),
         ),
-        contentPadding: const EdgeInsets.fromLTRB(12, 20, 12, 12),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       ),
     );
   }
@@ -787,7 +861,7 @@ class AppTheme {
     Widget? suffixIcon,
     bool isDense = true,
     EdgeInsetsGeometry contentPadding =
-        const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+        const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
   }) {
     return InputDecoration(
       isDense: isDense,
@@ -797,6 +871,18 @@ class AppTheme {
       errorText: errorText,
       suffixIcon: suffixIcon,
       contentPadding: contentPadding,
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(inputRadius),
+        borderSide: BorderSide(color: colors.border),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(inputRadius),
+        borderSide: BorderSide(color: colors.border),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(inputRadius),
+        borderSide: BorderSide(color: colors.accent, width: 1.5),
+      ),
     );
   }
 
