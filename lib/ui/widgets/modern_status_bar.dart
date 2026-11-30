@@ -11,10 +11,12 @@ class ModernStatusBar extends StatefulWidget {
     super.key,
     required this.controller,
     required this.onOpenProblems,
+    this.onOpenOfdSeals,
   });
 
   final EditorController controller;
   final VoidCallback onOpenProblems;
+  final VoidCallback? onOpenOfdSeals;
 
   static const height = 36.0;
 
@@ -201,6 +203,20 @@ class _ModernStatusBarState extends State<ModernStatusBar> {
                           ),
                           const SizedBox(width: 8),
                         ],
+                        if (ctrl.isOfdSource)
+                          HoverStateBuilder(
+                            enabled: widget.onOpenOfdSeals != null,
+                            onTap: widget.onOpenOfdSeals,
+                            builder: (context, hovered, pressed) =>
+                                _StatusChip(
+                              label: ctrl.ofdSeals.isEmpty
+                                  ? 'OFD'
+                                  : 'OFD · ${ctrl.ofdSeals.length} 签章',
+                              color: hovered ? c.accent : c.mutedText,
+                              bg: hovered ? c.accentSoft : c.subtleFill,
+                            ),
+                          ),
+                        if (ctrl.isOfdSource) const SizedBox(width: 8),
                         if (ctrl.problems.isNotEmpty)
                           HoverStateBuilder(
                             enabled: true,

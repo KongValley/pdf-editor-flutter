@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
 
 import '../../state/editor_controller.dart';
 import '../theme/app_theme.dart';
@@ -222,6 +223,17 @@ class _DocumentTab extends StatelessWidget {
                             ),
                           ),
                         ),
+                        if (p.extension(title).toLowerCase() == '.ofd') ...[
+                          const SizedBox(width: 5),
+                          Text(
+                            'OFD',
+                            style: TextStyle(
+                              fontSize: AppTypography.caption,
+                              color: active ? c.accent : c.mutedText,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
                         if (dirty) ...[
                           const SizedBox(width: 6),
                           const SizedBox.square(

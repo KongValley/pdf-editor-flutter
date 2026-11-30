@@ -71,7 +71,7 @@ class WelcomeView extends StatelessWidget {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '本地离线阅读、批注与页面批处理工作台',
+                        '本地离线阅读、批注与 PDF / OFD 页面处理工作台',
                         style: TextStyle(
                           fontSize: AppTypography.body,
                           color: c.mutedText,
@@ -100,7 +100,7 @@ class WelcomeView extends StatelessWidget {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      '拖放 PDF 或 PNG/JPEG 图片到窗口任意位置，或点击下方入口开始',
+                      '拖放 PDF / OFD 或 PNG/JPEG 图片到窗口任意位置，或点击下方入口开始',
                       style: TextStyle(
                         fontSize: AppTypography.caption,
                         color: c.mutedText,
@@ -115,7 +115,7 @@ class WelcomeView extends StatelessWidget {
             FilledButton.icon(
               onPressed: onOpenFile,
               icon: const Icon(Icons.folder_open_rounded, size: 18),
-              label: const Text('打开 PDF 文件 (Ctrl+O)'),
+              label: const Text('打开 PDF / OFD 文件 (Ctrl+O)'),
               style: FilledButton.styleFrom(
                 padding: const EdgeInsets.symmetric(vertical: 14),
                 shape: RoundedRectangleBorder(

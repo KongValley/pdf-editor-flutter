@@ -8,6 +8,7 @@ import '../../models/document_models.dart';
 import '../../services/native_bridge.dart';
 import '../../services/recent_and_log_service.dart';
 import '../../services/system_fonts_service.dart';
+import '../../services/ofd/ofd_models.dart';
 import '../../state/editor_controller.dart';
 import '../../utils/page_range.dart';
 import '../theme/app_theme.dart';
@@ -15,6 +16,178 @@ import '../widgets/desktop_controls.dart';
 import '../widgets/hover_feedback.dart';
 
 enum UnsavedChangesChoice { save, discard, cancel }
+
+Future<void> showOfdSealsDialog(
+  BuildContext context,
+  EditorController controller,
+) async {
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) {
+      final c = ctx.appColors;
+      final seals = controller.ofdSeals;
+      return AlertDialog(
+        title: DesktopDialogHeader(
+          icon: Icons.verified_outlined,
+          title: 'OFD 电子签章',
+          subtitle: controller.displayFileName,
+          onClose: () => Navigator.of(ctx).pop(),
+        ),
+        content: SizedBox(
+          width: 520,
+          child: seals.isEmpty
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '当前 OFD 未发现可解析的电子签章。',
+                      style: TextStyle(fontSize: AppTypography.body),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Phase 1 仅渲染签章并读取签章元数据，不执行在线验证或 SM2 密码学验签。',
+                      style: TextStyle(
+                        fontSize: AppTypography.caption,
+                        color: c.mutedText,
+                        height: 1.45,
+                      ),
+                    ),
+                  ],
+                )
+              : SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var index = 0; index < seals.length; index++) ...[
+                        if (index > 0) const SizedBox(height: 8),
+                        _OfdSealCard(
+                          seal: seals[index],
+                          onPageTap: (page) {
+                            Navigator.of(ctx).pop();
+                            controller.jumpToPage(page);
+                          },
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+                      Text(
+                        'Phase 1 仅渲染签章并读取签章元数据，不执行在线验证或 SM2 密码学验签。',
+                        style: TextStyle(
+                          fontSize: AppTypography.caption,
+                          color: c.mutedText,
+                          height: 1.45,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('关闭'),
+          ),
+        ],
+      );
+    },
+  );
+}
+
+class _OfdSealCard extends StatelessWidget {
+  const _OfdSealCard({required this.seal, required this.onPageTap});
+
+  final OfdSealInfo seal;
+  final ValueChanged<int> onPageTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.appColors;
+    String formatTime(DateTime? value) =>
+        value == null ? '—' : value.toLocal().toString().split('.').first;
+    final pages = seal.pageNumbers.isNotEmpty
+        ? seal.pageNumbers
+        : (seal.pageRef == null ? const <int>[] : [seal.pageRef!]);
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: c.subtleFill,
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: c.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                seal.isVector ? Icons.polyline_outlined : Icons.image_outlined,
+                size: 18,
+                color: c.accent,
+              ),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  seal.sealName,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: AppTypography.body,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Text(
+                seal.isVector ? '矢量子OFD印章' : '图片印章',
+                style: TextStyle(
+                  fontSize: AppTypography.caption,
+                  color: c.mutedText,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '签章人：${seal.signerName ?? '—'}',
+            style: TextStyle(fontSize: AppTypography.caption),
+          ),
+          Text(
+            '服务商：${seal.providerName ?? '—'}',
+            style: TextStyle(fontSize: AppTypography.caption),
+          ),
+          Text(
+            '签署时间：${formatTime(seal.signTime)}',
+            style: TextStyle(fontSize: AppTypography.caption),
+          ),
+          Text(
+            '有效期：${formatTime(seal.validFrom)} 至 ${formatTime(seal.validTo)}',
+            style: TextStyle(fontSize: AppTypography.caption),
+          ),
+          if (pages.isNotEmpty) ...[
+            const SizedBox(height: 5),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                for (final page in pages)
+                  TextButton(
+                    onPressed: () => onPageTap(page),
+                    style: TextButton.styleFrom(
+                      padding: EdgeInsets.zero,
+                      minimumSize: const Size(1, 28),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: Text(
+                      '跳转到第 $page 页',
+                      style: const TextStyle(fontSize: AppTypography.caption),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
 
 Future<UnsavedChangesChoice> showUnsavedChangesDialog(
   BuildContext context, {

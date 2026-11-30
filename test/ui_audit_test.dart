@@ -185,12 +185,12 @@ void main() {
     final card = tester.getRect(
       find
           .ancestor(
-            of: find.text('打开 PDF 文件 (Ctrl+O)'),
+            of: find.text('打开 PDF / OFD 文件 (Ctrl+O)'),
             matching: find.byType(Container),
           )
           .last,
     );
-    final open = tester.getRect(find.text('打开 PDF 文件 (Ctrl+O)'));
+    final open = tester.getRect(find.text('打开 PDF / OFD 文件 (Ctrl+O)'));
     final merge = tester.getRect(find.text('合并 PDF'));
     final image = tester.getRect(find.text('图片转 PDF'));
     final recent = tester.getRect(find.text('最近打开'));

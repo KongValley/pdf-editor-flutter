@@ -37,7 +37,10 @@ Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   await pdfrxFlutterInitialize();
   final initialPdf = args.firstWhereOrNull(
-    (a) => a.toLowerCase().endsWith('.pdf') && File(a).existsSync(),
+    (a) =>
+        (a.toLowerCase().endsWith('.pdf') ||
+            a.toLowerCase().endsWith('.ofd')) &&
+        File(a).existsSync(),
   );
   runApp(PdfEditorApp(initialFilePath: initialPdf));
 }
@@ -562,6 +565,16 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
         icon: Icons.save_outlined, shortcut: 'Ctrl+S', enabled: hasDoc, keywords: const ['save'], onExecute: _handleSave),
       CommandPaletteAction(id: 'save-as', group: '文件', label: '另存为 PDF',
         icon: Icons.save_as_outlined, shortcut: 'Ctrl+Shift+S', enabled: hasDoc && !ctrl.encrypted, keywords: const ['save as'], onExecute: _handleSaveAs),
+      if (ctrl.isOfdSource)
+        CommandPaletteAction(
+          id: 'ofd-seals',
+          group: '文件',
+          label: '查看 OFD 电子签章',
+          icon: Icons.verified_outlined,
+          enabled: hasDoc,
+          keywords: const ['ofd', 'seal', 'signature', '签章'],
+          onExecute: () => showOfdSealsDialog(context, ctrl),
+        ),
       CommandPaletteAction(id: 'export', group: '文件', label: '导出页面 / 图片',
         icon: Icons.ios_share_rounded, shortcut: 'Ctrl+E', enabled: hasDoc, keywords: const ['export', 'PNG'], onExecute: _handleExportPagesDialog),
       CommandPaletteAction(id: 'print', group: '文件', label: '打印文档',
@@ -620,9 +633,9 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
 
   Future<void> _handleOpenFile() async {
     final picked = await FilePicker.pickFile(
-      dialogTitle: '打开 PDF 文档',
+      dialogTitle: '打开 PDF / OFD 文档',
       type: FileType.custom,
-      allowedExtensions: const ['pdf'],
+      allowedExtensions: const ['pdf', 'ofd'],
     );
     final path = picked?.path;
     if (path != null) {
@@ -650,6 +663,10 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     final ctrl = widget.controller;
     if (!ctrl.hasDocument) return false;
     ctrl.flushPendingInlineEdits();
+    if (ctrl.isOfdSource) {
+      ctrl.showToast('OFD 原文件只读保护中，将另存为 PDF（原电子签章不受影响）');
+      return _handleSaveAs();
+    }
     return await ctrl.saveDocument();
   }
 
@@ -663,7 +680,9 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     }
     final outPath = await NativeBridge.pickSaveFile(
       dialogTitle: '另存为 PDF',
-      fileName: '${ctrl.fileStem}_edited.pdf',
+      fileName: ctrl.isOfdSource
+          ? '${ctrl.fileStem}.pdf'
+          : '${ctrl.fileStem}_edited.pdf',
       filterLabel: 'PDF 文档 (*.pdf)',
       ext: 'pdf',
     );
@@ -1060,15 +1079,18 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     final paths = details.files.map((f) => f.path).where((s) => s.isNotEmpty).toList();
     if (paths.isEmpty) return;
 
-    final pdfPaths = paths
-        .where((s) => p.extension(s).toLowerCase() == '.pdf')
+    final documentPaths = paths
+        .where((s) {
+          final ext = p.extension(s).toLowerCase();
+          return ext == '.pdf' || ext == '.ofd';
+        })
         .toList();
-    if (pdfPaths.length >= 2) {
-      await _handleMergePdf(initialPaths: pdfPaths);
+    if (documentPaths.length >= 2) {
+      await _handleMergePdf(initialPaths: documentPaths);
       return;
     }
-    if (pdfPaths.length == 1) {
-      await _openPath(pdfPaths.first);
+    if (documentPaths.length == 1) {
+      await _openPath(documentPaths.first);
       return;
     }
 
@@ -1081,7 +1103,7 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
       return;
     }
 
-    widget.controller.showToast('仅支持拖入 PDF 或 PNG/JPG 图片', isError: true);
+    widget.controller.showToast('仅支持拖入 PDF/OFD 或 PNG/JPG 图片', isError: true);
   }
 
   @override
@@ -1343,6 +1365,8 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
                           controller: ctrl,
                           onOpenProblems: () =>
                               showProblemsDialog(context, ctrl),
+                          onOpenOfdSeals: () =>
+                              showOfdSealsDialog(context, ctrl),
                         ),
                       ),
                     ],

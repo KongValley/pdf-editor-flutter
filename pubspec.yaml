@@ -12,6 +12,7 @@ dependencies:
   flutter_localizations:
     sdk: flutter
   cupertino_icons: ^1.0.8
+  archive: ^4.7.1
   collection: ^1.19.1
   desktop_drop: ^0.8.4
   ffi: ^2.2.0
@@ -26,6 +27,8 @@ dependencies:
   pdfrx: ^3.0.0
   pdfrx_engine: ^0.9.3
   uuid: ^4.6.0
+  vector_math: ^2.2.0
+  xml: ^7.0.1
 
 dev_dependencies:
   flutter_test:

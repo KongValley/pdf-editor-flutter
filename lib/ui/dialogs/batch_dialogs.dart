@@ -9,6 +9,7 @@ import '../../models/document_models.dart';
 import '../../services/image_to_pdf_service.dart';
 import '../../services/native_bridge.dart';
 import '../../services/pdf_engine_service.dart';
+import '../../services/ofd/ofd_to_pdf_bridge.dart';
 import '../../state/editor_controller.dart';
 import '../../utils/page_range.dart';
 import '../theme/app_theme.dart';
@@ -26,12 +27,16 @@ class _MergeEntry {
     required this.pageCount,
     this.isCurrent = false,
     this.password,
+    this.displayPath,
+    this.tempPath,
   }) : rangeCtrl = TextEditingController(text: '1-$pageCount');
 
   final String path;
   final int pageCount;
   final bool isCurrent;
   final String? password;
+  final String? displayPath;
+  final String? tempPath;
   bool included = true;
   final TextEditingController rangeCtrl;
 
@@ -59,7 +64,19 @@ Future<void> showMergeDialog(
       );
       if (choice == UnsavedChangesChoice.cancel) return;
       if (choice == UnsavedChangesChoice.save) {
-        final saved = await controller.saveDocument();
+        final bool saved;
+        if (controller.isOfdSource) {
+          final outPath = await NativeBridge.pickSaveFile(
+            dialogTitle: '另存为 PDF',
+            fileName: '${controller.fileStem}.pdf',
+            filterLabel: 'PDF 文档 (*.pdf)',
+            ext: 'pdf',
+          );
+          if (outPath == null || outPath.trim().isEmpty) return;
+          saved = await controller.saveDocument(saveAsPath: outPath);
+        } else {
+          saved = await controller.saveDocument();
+        }
         if (!saved) return;
       }
     }
@@ -69,10 +86,11 @@ Future<void> showMergeDialog(
   final entries = <_MergeEntry>[
     if (hasCurrent)
       _MergeEntry(
-        path: controller.filePath!,
+        path: controller.activeRenderPath ?? controller.filePath!,
         pageCount: controller.pageCount,
         isCurrent: true,
         password: controller.password,
+        displayPath: controller.filePath!,
       ),
   ];
   final outNameCtrl = TextEditingController(
@@ -84,10 +102,26 @@ Future<void> showMergeDialog(
   var openFolderAfter = true;
 
   Future<void> addPdfPath(String path) async {
+    var inspectPath = path;
+    String? bridgeTemp;
+    if (p.extension(path).toLowerCase() == '.ofd') {
+      try {
+        final bridged = await const OfdToPdfBridge().convertFile(path);
+        inspectPath = bridged.pdfPath;
+        bridgeTemp = inspectPath;
+      } catch (e) {
+        controller.showToast(
+          '无法读取 ${p.basename(path)}：$e',
+          isError: true,
+        );
+        return;
+      }
+    }
     String? pw;
     var wrongPw = false;
     while (true) {
-      final info = await PdfEngineService.inspectDocument(path, password: pw);
+      final info =
+          await PdfEngineService.inspectDocument(inspectPath, password: pw);
       if (info.passwordRequired) {
         if (!context.mounted) return;
         pw = await showPasswordPromptDialog(context, wrongPassword: wrongPw);
@@ -103,9 +137,11 @@ Future<void> showMergeDialog(
         return;
       }
       entries.add(_MergeEntry(
-        path: path,
+        path: inspectPath,
         pageCount: info.pageCount,
         password: pw,
+        displayPath: path,
+        tempPath: bridgeTemp,
       ));
       if (!userPickedDir && outputDir.isEmpty) {
         outputDir = p.dirname(path);
@@ -191,7 +227,7 @@ Future<void> showMergeDialog(
                           onPressed: () async {
                             final picked = await FilePicker.pickFiles(
                               type: FileType.custom,
-                              allowedExtensions: ['pdf'],
+                              allowedExtensions: ['pdf', 'ofd'],
                             );
                             if (picked.isEmpty) return;
                             for (final f in picked) {
@@ -284,7 +320,7 @@ Future<void> showMergeDialog(
                                               CrossAxisAlignment.start,
                                           children: [
                                             Text(
-                                              '${p.basename(e.path)}${e.isCurrent ? "（当前文档）" : ""}',
+                                              '${p.basename(e.displayPath ?? e.path)}${e.isCurrent ? "（当前文档）" : ""}',
                                               overflow: TextOverflow.ellipsis,
                                               style: const TextStyle(
                                                 fontSize: AppTypography.body,
@@ -471,6 +507,9 @@ Future<void> showMergeDialog(
   } finally {
     for (final e in entries) {
       e.dispose();
+      if (e.tempPath != null) {
+        await File(e.tempPath!).delete().catchError((_) => File(e.tempPath!));
+      }
     }
     outNameCtrl.dispose();
   }

@@ -33,7 +33,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
 
     expect(find.text('PDF 编辑器'), findsWidgets);
-    expect(find.text('打开 PDF 文件 (Ctrl+O)'), findsOneWidget);
+    expect(find.text('打开 PDF / OFD 文件 (Ctrl+O)'), findsOneWidget);
     expect(find.text('图片转 PDF'), findsOneWidget);
     expect(find.text('就绪'), findsOneWidget);
   });
