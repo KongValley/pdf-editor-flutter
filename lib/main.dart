@@ -555,12 +555,12 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     final hasDoc = ctrl.hasDocument;
     final spec = _layoutSpec;
     await showCommandPaletteDialog(context, actions: [
-      CommandPaletteAction(id: 'open', group: '文件', label: '打开 PDF 文件',
-        icon: Icons.folder_open_rounded, shortcut: 'Ctrl+O', keywords: const ['open', 'file'], onExecute: _handleOpenFile),
+      CommandPaletteAction(id: 'open', group: '文件', label: '打开 PDF / OFD 文件',
+        icon: Icons.folder_open_rounded, shortcut: 'Ctrl+O', keywords: const ['open', 'file', 'pdf', 'ofd'], onExecute: _handleOpenFile),
       CommandPaletteAction(id: 'image-to-pdf', group: '文件', label: '图片转 PDF',
         icon: Icons.photo_library_outlined, keywords: const ['convert', 'image', 'PNG', 'JPEG'], onExecute: _handleImageToPdf),
-      CommandPaletteAction(id: 'merge', group: '文件', label: '合并 PDF',
-        icon: Icons.merge_type_rounded, keywords: const ['merge', 'combine'], onExecute: _handleMergePdf),
+      CommandPaletteAction(id: 'merge', group: '文件', label: '合并 PDF / OFD',
+        icon: Icons.merge_type_rounded, keywords: const ['merge', 'combine', 'ofd'], onExecute: _handleMergePdf),
       CommandPaletteAction(id: 'save', group: '文件', label: '保存 PDF',
         icon: Icons.save_outlined, shortcut: 'Ctrl+S', enabled: hasDoc, keywords: const ['save'], onExecute: _handleSave),
       CommandPaletteAction(id: 'save-as', group: '文件', label: '另存为 PDF',
@@ -613,8 +613,8 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
           icon: Icons.delete_sweep_outlined, shortcut: 'Ctrl+Shift+Del', enabled: !ctrl.encrypted && ctrl.pageCount > 1, keywords: const ['delete', 'remove', 'page'], onExecute: _handleDeletePagesDialog),
         CommandPaletteAction(id: 'page-extract', group: '页面批处理', label: '提取页面为 PDF…',
           icon: Icons.content_cut_rounded, keywords: const ['extract', 'page'], onExecute: _handleExtractPagesDialog),
-        CommandPaletteAction(id: 'page-split', group: '页面批处理', label: '批量拆分 PDF…',
-          icon: Icons.call_split_rounded, keywords: const ['split', 'batch'], onExecute: () => showSplitDialog(context, ctrl)),
+        CommandPaletteAction(id: 'page-split', group: '页面批处理', label: '批量拆分 PDF / OFD…',
+          icon: Icons.call_split_rounded, keywords: const ['split', 'batch', 'ofd'], onExecute: () => showSplitDialog(context, ctrl)),
         CommandPaletteAction(id: 'page-orientation', group: '页面批处理', label: '统一页面方向…',
           icon: Icons.auto_fix_high_rounded, enabled: !ctrl.encrypted, keywords: const ['orientation', 'rotate', 'ocr'], onExecute: () => showOrientationUnifyDialog(context, ctrl)),
         CommandPaletteAction(id: 'page-numbers', group: '页面批处理', label: '添加页码…',
@@ -1481,7 +1481,7 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
                               size: 28, color: c.accent),
                           const SizedBox(width: 12),
                           const Text(
-                            '松开以打开/合并 PDF，或将 PNG/JPG 转为 PDF',
+                            '松开以打开/合并 PDF 或 OFD，或将 PNG/JPG 转为 PDF',
                             style: TextStyle(
                               fontSize: AppTypography.title,
                               fontWeight: FontWeight.w600,

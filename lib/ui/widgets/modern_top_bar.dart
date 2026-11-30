@@ -326,7 +326,7 @@ class ModernTopBar extends StatelessWidget {
               _TopButton(
                 icon: Icons.folder_open_rounded,
                 label: density == TopBarDensity.ultraCompact ? null : '打开',
-                tooltip: '打开 PDF 文件 (Ctrl+O)',
+                tooltip: '打开 PDF / OFD 文件 (Ctrl+O)',
                 enabled: !busy,
                 onPressed: onOpenFile,
               ),
@@ -343,7 +343,7 @@ class ModernTopBar extends StatelessWidget {
                 _TopButton(
                   icon: Icons.merge_type_rounded,
                   label: '合并',
-                  tooltip: '选择并合并多个 PDF 文件',
+                  tooltip: '选择并合并多个 PDF / OFD 文件',
                   enabled: !busy,
                   onPressed: onMergePdf,
                 ),

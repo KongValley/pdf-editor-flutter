@@ -111,7 +111,7 @@ class _OfdSealCard extends StatelessWidget {
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: c.subtleFill,
-        borderRadius: BorderRadius.circular(9),
+        borderRadius: BorderRadius.circular(AppTheme.controlRadius),
         border: Border.all(color: c.border),
       ),
       child: Column(
@@ -1169,7 +1169,7 @@ Future<void> showAboutSelfCheckDialog(
           title: DesktopDialogHeader(
             icon: Icons.picture_as_pdf_rounded,
             title: '关于与环境自检',
-            subtitle: 'PDF 编辑器 v2.2.0（Flutter + PDFium 原生桌面版）',
+            subtitle: 'PDF 编辑器 v2.3.0（Flutter + PDFium 原生桌面版）',
             onClose: () => Navigator.of(ctx).pop(),
           ),
           content: SizedBox(

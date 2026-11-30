@@ -16,9 +16,13 @@ class OfdSealParser {
     required String signaturesPath,
     List<OfdPage> pages = const [],
     OfdNestedParser? nestedParser,
+    List<String>? warnings,
   }) {
     final signaturesBytes = reader.read(signaturesPath);
-    if (signaturesBytes == null) return const [];
+    if (signaturesBytes == null) {
+      warnings?.add('电子签章索引文件不存在：$signaturesPath');
+      return const [];
+    }
     final root = XmlDocument.parse(
       utf8.decode(signaturesBytes, allowMalformed: true),
     ).rootElement;
@@ -35,9 +39,15 @@ class OfdSealParser {
           _text(entry, 'SignatureFile');
       if (loc == null || loc.isEmpty) continue;
       final path = reader.resolve(loc, base: base);
-      if (path == null) continue;
+      if (path == null) {
+        warnings?.add('电子签章描述文件不存在：$loc');
+        continue;
+      }
       final xmlBytes = reader.read(path);
-      if (xmlBytes == null) continue;
+      if (xmlBytes == null) {
+        warnings?.add('电子签章描述文件读取为空：$path');
+        continue;
+      }
       try {
         final signature = XmlDocument.parse(
           utf8.decode(xmlBytes, allowMalformed: true),
@@ -92,6 +102,9 @@ class OfdSealParser {
           signedValue ?? Uint8List(0),
           nestedParser: nestedParser,
         );
+        if (warnings != null && metadata.nestedOfdDoc != null) {
+          warnings.addAll(metadata.nestedOfdDoc!.warnings);
+        }
 
         result.add(
           OfdSealInfo(
@@ -119,8 +132,10 @@ class OfdSealParser {
             nestedOfdDoc: metadata.nestedOfdDoc,
           ),
         );
-      } catch (_) {
-        // A broken signature must not prevent the document body from opening.
+      } catch (e) {
+        // A broken signature must not prevent the document body from opening,
+        // but we surface the failure so the user is not misled silently.
+        warnings?.add('电子签章解析失败 ($path)：$e');
       }
     }
     return result;

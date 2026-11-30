@@ -782,7 +782,7 @@ class AppTheme {
           ),
           shape: WidgetStatePropertyAll(
             RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(panelRadius),
               side: BorderSide(color: ext.border),
             ),
           ),
@@ -869,6 +869,10 @@ class AppTheme {
       fillColor: colors.subtleFill,
       hintText: hintText,
       errorText: errorText,
+      errorStyle: const TextStyle(
+        fontSize: AppTypography.caption,
+        color: danger,
+      ),
       suffixIcon: suffixIcon,
       contentPadding: contentPadding,
       border: OutlineInputBorder(
@@ -882,6 +886,14 @@ class AppTheme {
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(inputRadius),
         borderSide: BorderSide(color: colors.accent, width: 1.5),
+      ),
+      errorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(inputRadius),
+        borderSide: const BorderSide(color: danger),
+      ),
+      focusedErrorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(inputRadius),
+        borderSide: const BorderSide(color: danger, width: 1.5),
       ),
     );
   }

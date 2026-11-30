@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -7,10 +8,53 @@ import 'ofd_models.dart';
 class OfdFontResolver {
   const OfdFontResolver();
 
+  static const Set<int> _ttfOutlineVersions = {
+    0x00010000,
+    0x74727565, // 'true'
+  };
+
+  static const Set<String> _requiredTtfTables = {
+    'head',
+    'hhea',
+    'hmtx',
+    'maxp',
+    'name',
+    'cmap',
+    'loca',
+    'glyf',
+  };
+
+  /// Verifies that standalone font bytes use TrueType outlines (`loca`/`glyf`)
+  /// rather than CFF (`OTTO`) or truncated tables so `PdfTtfFont` / `TtfWriter`
+  /// can safely subset and embed them.
+  static bool isTrueTypeOutlineFont(Uint8List bytes) {
+    if (bytes.length < 12) return false;
+    final bd = ByteData.sublistView(bytes);
+    final sfntVersion = bd.getUint32(0);
+    if (!_ttfOutlineVersions.contains(sfntVersion)) return false;
+    final numTables = bd.getUint16(4);
+    if (numTables == 0 || numTables > 256 || 12 + numTables * 16 > bytes.length) {
+      return false;
+    }
+    final found = <String>{};
+    for (var i = 0; i < numTables; i++) {
+      final recAt = 12 + i * 16;
+      final tag = latin1.decode(bytes.sublist(recAt, recAt + 4));
+      final offset = bd.getUint32(recAt + 8);
+      final length = bd.getUint32(recAt + 12);
+      if (offset + length > bytes.length) return false;
+      found.add(tag);
+    }
+    return found.containsAll(_requiredTtfTables);
+  }
+
   Future<Uint8List?> resolve(OfdFontDef font) async {
     if (font.bytes != null && font.bytes!.isNotEmpty) {
       try {
-        return extractStandaloneTtf(font.bytes!, font.fontIndex);
+        final extracted = extractStandaloneTtf(font.bytes!, font.fontIndex);
+        if (isTrueTypeOutlineFont(extracted)) {
+          return extracted;
+        }
       } catch (_) {}
     }
     final aliases = aliasesForFamily(font.family);
@@ -18,7 +62,10 @@ class OfdFontResolver {
       final face = await SystemFontsService.findFont(alias);
       if (face == null) continue;
       try {
-        return await SystemFontsService.readFaceBytes(face);
+        final bytes = await SystemFontsService.readFaceBytes(face);
+        if (isTrueTypeOutlineFont(bytes)) {
+          return bytes;
+        }
       } catch (_) {}
     }
     return _readWindowsFallback(font.family);
@@ -28,7 +75,13 @@ class OfdFontResolver {
     final defaultPath = SystemFontsService.findDefaultCjkFontPath();
     if (defaultPath != null && File(defaultPath).existsSync()) {
       try {
-        return extractStandaloneTtf(await File(defaultPath).readAsBytes(), 0);
+        final extracted = extractStandaloneTtf(
+          await File(defaultPath).readAsBytes(),
+          0,
+        );
+        if (isTrueTypeOutlineFont(extracted)) {
+          return extracted;
+        }
       } catch (_) {}
     }
     return _readWindowsFallback('SimSun');
@@ -100,7 +153,8 @@ class OfdFontResolver {
       final file = File('$windir\\Fonts\\$fileName');
       if (!file.existsSync()) continue;
       try {
-        return extractStandaloneTtf(file.readAsBytesSync(), 0);
+        final extracted = extractStandaloneTtf(file.readAsBytesSync(), 0);
+        if (isTrueTypeOutlineFont(extracted)) return extracted;
       } catch (_) {}
     }
     return null;

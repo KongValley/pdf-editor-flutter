@@ -57,16 +57,26 @@ void main() {
         pageCount: 4,
       ),
     );
+    controller.openTabs.add(
+      const DocumentTabItem(
+        path: r'C:\docs\notice.ofd',
+        title: 'notice.ofd',
+        pageCount: 1,
+      ),
+    );
     controller.refresh();
     await tester.pump();
 
     expect(find.text('active.pdf'), findsOneWidget);
     expect(find.text('other.pdf'), findsOneWidget);
-    expect(find.byTooltip('关闭标签'), findsNWidgets(2));
+    expect(find.text('notice.ofd'), findsOneWidget);
+    expect(find.text('OFD'), findsOneWidget);
+    expect(find.byIcon(Icons.article_outlined), findsOneWidget);
+    expect(find.byTooltip('关闭标签'), findsNWidgets(3));
 
     await tester.tap(find.text('other.pdf'));
     expect(selected, r'C:\docs\other.pdf');
-    await tester.tap(find.byTooltip('关闭标签').last);
+    await tester.tap(find.byTooltip('关闭标签').at(1));
     expect(closed, r'C:\docs\other.pdf');
   });
 

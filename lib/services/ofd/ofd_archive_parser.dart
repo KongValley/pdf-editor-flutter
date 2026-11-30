@@ -13,17 +13,42 @@ import 'ofd_seal_parser.dart';
 typedef OfdNestedParser = OfdDocument Function(Uint8List bytes);
 
 class OfdArchiveReader {
-  OfdArchiveReader(Archive archive)
-    : _files = {
-        for (final file in archive)
-          if (file.isFile)
-            _normalise(file.name): Uint8List.fromList(file.content),
-      };
+  static const int maxArchiveEntries = 4096;
+  static const int maxEntryBytes = 64 * 1024 * 1024;
+  static const int maxTotalDecompressedBytes = 256 * 1024 * 1024;
+
+  OfdArchiveReader(Archive archive) : _files = _extractSafely(archive);
 
   OfdArchiveReader.fromMap(Map<String, Uint8List> files)
     : _files = {
         for (final entry in files.entries) _normalise(entry.key): entry.value,
       };
+
+  static Map<String, Uint8List> _extractSafely(Archive archive) {
+    final map = <String, Uint8List>{};
+    var totalBytes = 0;
+    var entries = 0;
+    for (final file in archive) {
+      if (++entries > maxArchiveEntries) {
+        throw const FormatException('OFD 压缩包条目数量超出安全上限');
+      }
+      if (!file.isFile) continue;
+      if (file.size > maxEntryBytes ||
+          totalBytes + file.size > maxTotalDecompressedBytes) {
+        throw const FormatException('OFD 压缩包声明的解压体积超出安全上限');
+      }
+      final bytes = Uint8List.fromList(file.content);
+      if (bytes.length > maxEntryBytes) {
+        throw const FormatException('OFD 压缩包单个文件解压体积超出安全上限');
+      }
+      totalBytes += bytes.length;
+      if (totalBytes > maxTotalDecompressedBytes) {
+        throw const FormatException('OFD 压缩包累计解压体积超出安全上限');
+      }
+      map[_normalise(file.name)] = bytes;
+    }
+    return map;
+  }
 
   final Map<String, Uint8List> _files;
 
@@ -87,16 +112,41 @@ class OfdArchiveReader {
 class OfdArchiveParser {
   const OfdArchiveParser();
 
+  static const int maxCompressedBytes = 128 * 1024 * 1024;
+  static const int maxNestedDepth = 4;
+
   Future<OfdDocument> parseFile(String path) async {
     return parseBytes(await File(path).readAsBytes(), sourcePath: path);
   }
 
-  OfdDocument parseBytes(Uint8List bytes, {String? sourcePath}) {
+  OfdDocument parseBytes(
+    Uint8List bytes, {
+    String? sourcePath,
+    int nestingDepth = 0,
+  }) {
+    if (nestingDepth > maxNestedDepth) {
+      return OfdDocument(
+        pages: const [],
+        warnings: const ['嵌套 OFD 层级过深，已跳过'],
+        sourcePath: sourcePath,
+      );
+    }
+    if (bytes.length > maxCompressedBytes) {
+      throw const FormatException('OFD 文件体积超出 128 MB 上限');
+    }
     final archive = ZipDecoder().decodeBytes(bytes);
-    return parseArchive(OfdArchiveReader(archive), sourcePath: sourcePath);
+    return parseArchive(
+      OfdArchiveReader(archive),
+      sourcePath: sourcePath,
+      nestingDepth: nestingDepth,
+    );
   }
 
-  OfdDocument parseArchive(OfdArchiveReader reader, {String? sourcePath}) {
+  OfdDocument parseArchive(
+    OfdArchiveReader reader, {
+    String? sourcePath,
+    int nestingDepth = 0,
+  }) {
     final warnings = <String>[];
     final ofdPath = reader.resolve('OFD.xml');
     if (ofdPath == null) {
@@ -107,8 +157,8 @@ class OfdArchiveParser {
       );
     }
     final ofd = _parseXml(reader.read(ofdPath)!);
-    final root = _element(ofd, 'OFD') ?? ofd.rootElement;
-    final docBody = _element(root, 'DocBody');
+    final root = _directChild(ofd, 'OFD') ?? ofd.rootElement;
+    final docBody = _directChild(root, 'DocBody');
 
     // GB/T 33190 puts <ofd:DocRoot> and <ofd:Signatures> as child elements of
     // <ofd:DocBody>; also keep attribute fallback for compact fixtures.
@@ -129,11 +179,12 @@ class OfdArchiveParser {
     }
 
     final document = _parseXml(reader.read(documentPath)!);
-    final documentRoot = _element(document, 'Document') ?? document.rootElement;
+    final documentRoot =
+        _directChild(document, 'Document') ?? document.rootElement;
     final docBase = _dirname(documentPath);
-    final commonData = _element(documentRoot, 'CommonData');
+    final commonData = _directChild(documentRoot, 'CommonData');
     final defaultArea =
-        _parseArea(_element(commonData, 'PageArea')) ??
+        _parseArea(_directChild(commonData, 'PageArea')) ??
         const OfdRect(0, 0, 210, 297);
 
     final resources = _parseResources(
@@ -158,7 +209,8 @@ class OfdArchiveParser {
       warnings,
     );
 
-    final pageElements = _descendants(_element(documentRoot, 'Pages'), 'Page');
+    final pagesEl = _directChild(documentRoot, 'Pages');
+    final pageElements = _children(pagesEl, 'Page');
     final pages = <OfdPage>[];
     for (final pageElement in pageElements) {
       final id = _attr(pageElement, 'ID') ?? '${pages.length + 1}';
@@ -171,7 +223,7 @@ class OfdArchiveParser {
 
       final area =
           parsedContent.area ??
-          _parseArea(_element(pageElement, 'Area')) ??
+          _parseArea(_directChild(pageElement, 'Area')) ??
           defaultArea;
 
       final templateRefs = <OfdTemplateRef>[
@@ -214,6 +266,7 @@ class OfdArchiveParser {
       docBase,
       pages,
       warnings,
+      nestingDepth: nestingDepth,
     );
 
     return OfdDocument(
@@ -236,8 +289,9 @@ class OfdArchiveParser {
     String ofdBase,
     String docBase,
     List<OfdPage> pages,
-    List<String> warnings,
-  ) {
+    List<String> warnings, {
+    int nestingDepth = 0,
+  }) {
     final sigLoc =
         _childText(docBody, 'Signatures') ??
         _childText(ofdRoot, 'Signatures') ??
@@ -256,7 +310,9 @@ class OfdArchiveParser {
         reader: reader,
         signaturesPath: signaturesPath,
         pages: pages,
-        nestedParser: (bytes) => parseBytes(bytes),
+        nestedParser: (bytes) =>
+            parseBytes(bytes, nestingDepth: nestingDepth + 1),
+        warnings: warnings,
       );
     } catch (e) {
       warnings.add('电子签章解析失败：$e');
@@ -283,12 +339,14 @@ class _ResourceBundle {
     required this.media,
     required this.drawParams,
     required this.colorSpaces,
+    this.compositeUnits = const {},
   });
 
   final Map<String, OfdFontDef> fonts;
   final Map<String, OfdMediaDef> media;
   final Map<String, OfdDrawParam> drawParams;
   final Map<String, String> colorSpaces;
+  final Map<String, List<OfdPageObject>> compositeUnits;
 }
 
 String _dirname(String path) {
@@ -310,39 +368,37 @@ String? _attr(XmlElement? element, String name) {
   return null;
 }
 
-String? _childText(XmlNode? node, String name) {
-  final el = _element(node, name);
-  if (el == null) return null;
-  final text = el.innerText.trim();
-  return text.isEmpty ? null : text;
-}
+bool _matchesName(XmlElement element, String name) =>
+    element.localName == name || element.name.local == name;
 
-XmlElement? _element(XmlNode? node, String name) {
-  if (node is XmlElement &&
-      (node.localName == name || node.name.local == name)) {
-    return node;
-  }
+XmlElement? _directChild(XmlNode? node, String name) {
   if (node == null) return null;
   for (final child in node.children) {
-    if (child is XmlElement) {
-      final found = _element(child, name);
-      if (found != null) return found;
+    if (child is XmlElement && _matchesName(child, name)) {
+      return child;
     }
   }
   return null;
 }
 
+String? _childText(XmlNode? node, String name) {
+  final el = _directChild(node, name);
+  if (el == null) return null;
+  final text = el.innerText.trim();
+  return text.isEmpty ? null : text;
+}
+
 Iterable<XmlElement> _children(XmlNode? node, String name) sync* {
   if (node == null) return;
   for (final child in node.children.whereType<XmlElement>()) {
-    if (child.localName == name || child.name.local == name) yield child;
+    if (_matchesName(child, name)) yield child;
   }
 }
 
 Iterable<XmlElement> _descendants(XmlNode? node, String name) sync* {
   if (node == null) return;
   for (final child in node.children.whereType<XmlElement>()) {
-    if (child.localName == name || child.name.local == name) yield child;
+    if (_matchesName(child, name)) yield child;
     yield* _descendants(child, name);
   }
 }
@@ -366,9 +422,9 @@ String _normaliseZOrder(String? raw) {
 OfdRect? _parseArea(XmlElement? area) {
   if (area == null) return null;
   final box =
-      _element(area, 'PhysicalBox') ??
-      _element(area, 'ApplicationBox') ??
-      _element(area, 'ContentBox') ??
+      _directChild(area, 'PhysicalBox') ??
+      _directChild(area, 'ApplicationBox') ??
+      _directChild(area, 'ContentBox') ??
       area;
   final values = _attr(box, 'Value') ?? box.innerText.trim();
   final numbers = OfdGeometry.parseDelta(values);
@@ -403,7 +459,9 @@ _ResourceBundle _parseResources(
   final media = <String, OfdMediaDef>{};
   final rawDrawParams = <String, _RawDrawParam>{};
   final colorSpaces = <String, String>{};
-  final common = _element(documentRoot, 'CommonData');
+  final compositeUnits = <String, List<OfdPageObject>>{};
+  final rawCompositeEls = <String, XmlElement>{};
+  final common = _directChild(documentRoot, 'CommonData');
   final resourceElements = <XmlElement>[
     ..._children(common, 'PublicRes'),
     ..._children(common, 'DocumentRes'),
@@ -429,7 +487,7 @@ _ResourceBundle _parseResources(
         if (id == null) continue;
         final fontFile =
             _attr(font, 'FontFile') ??
-            _element(font, 'FontFile')?.innerText.trim();
+            _directChild(font, 'FontFile')?.innerText.trim();
         final resolvedFont = fontFile == null || fontFile.isEmpty
             ? null
             : _resolveResourceFile(reader, fontFile, resDir, resBaseLoc);
@@ -438,7 +496,7 @@ _ResourceBundle _parseResources(
           family:
               _attr(font, 'FamilyName') ??
               _attr(font, 'FontName') ??
-              _element(font, 'FontName')?.innerText.trim() ??
+              _directChild(font, 'FontName')?.innerText.trim() ??
               'SimSun',
           fontFile: fontFile,
           fontIndex: int.tryParse(_attr(font, 'FontIndex') ?? '0') ?? 0,
@@ -452,7 +510,7 @@ _ResourceBundle _parseResources(
         if (id == null) continue;
         final file =
             _attr(mediaElement, 'MediaFile') ??
-            _element(mediaElement, 'MediaFile')?.innerText.trim();
+            _directChild(mediaElement, 'MediaFile')?.innerText.trim();
         final resolved = file == null || file.isEmpty
             ? null
             : _resolveResourceFile(reader, file, resDir, resBaseLoc);
@@ -478,17 +536,53 @@ _ResourceBundle _parseResources(
         if (id == null) continue;
         rawDrawParams[id] = _parseRawDrawParam(drawParam, id, colorSpaces);
       }
+      for (final unit in _descendants(root, 'CompositeGraphicUnit')) {
+        final id = _attr(unit, 'ID');
+        if (id != null) {
+          rawCompositeEls[id] = unit;
+        }
+      }
     } catch (e) {
       warnings.add('资源文件解析失败：$loc ($e)');
     }
   }
   final drawParams = _resolveDrawParams(rawDrawParams);
-  return _ResourceBundle(
+  final baseBundle = _ResourceBundle(
     fonts: fonts,
     media: media,
     drawParams: drawParams,
     colorSpaces: colorSpaces,
+    compositeUnits: compositeUnits,
   );
+  if (rawCompositeEls.isNotEmpty) {
+    final activeCompositeIds = <String>{};
+    List<OfdPageObject> resolveUnit(String id) {
+      final cached = compositeUnits[id];
+      if (cached != null) return cached;
+      final el = rawCompositeEls[id];
+      if (el == null || !activeCompositeIds.add(id)) return const [];
+      try {
+        final layers = _parseLayers(
+          el,
+          baseBundle,
+          warnings,
+          activeCompositeIds: activeCompositeIds,
+        );
+        final objs = <OfdPageObject>[
+          for (final layer in layers) ...layer.objects,
+        ];
+        compositeUnits[id] = objs;
+        return objs;
+      } finally {
+        activeCompositeIds.remove(id);
+      }
+    }
+
+    for (final id in rawCompositeEls.keys) {
+      resolveUnit(id);
+    }
+  }
+  return baseBundle;
 }
 
 Map<String, OfdTemplatePage> _parseTemplates(
@@ -500,7 +594,7 @@ Map<String, OfdTemplatePage> _parseTemplates(
   List<String> warnings,
 ) {
   final templates = <String, OfdTemplatePage>{};
-  final common = _element(documentRoot, 'CommonData');
+  final common = _directChild(documentRoot, 'CommonData');
   final docBase = _dirname(documentPath);
   for (final template in _children(common, 'TemplatePage')) {
     final id = _attr(template, 'ID');
@@ -509,14 +603,16 @@ Map<String, OfdTemplatePage> _parseTemplates(
     final path = loc == null ? null : reader.resolve(loc, base: docBase);
     final parsed = path == null
         ? _ParsedPageContent(
-            area: _parseArea(_element(template, 'Area')),
+            area: _parseArea(_directChild(template, 'Area')),
             layers: _parseLayers(template, resources, warnings),
           )
         : _parsePageContent(reader, path, resources, warnings);
     templates[id] = OfdTemplatePage(
       id: id,
       area:
-          parsed.area ?? _parseArea(_element(template, 'Area')) ?? defaultArea,
+          parsed.area ??
+          _parseArea(_directChild(template, 'Area')) ??
+          defaultArea,
       layers: parsed.layers,
     );
   }
@@ -533,7 +629,7 @@ _ParsedPageContent _parsePageContent(
   if (bytes == null) return const _ParsedPageContent();
   try {
     final root = _parseXml(bytes).rootElement;
-    final area = _parseArea(_element(root, 'Area'));
+    final area = _parseArea(_directChild(root, 'Area'));
     final templateRefs = <OfdTemplateRef>[
       for (final tpl in _children(root, 'Template'))
         if (_attr(tpl, 'TemplateID') case final tplId?)
@@ -557,10 +653,16 @@ _ParsedPageContent _parsePageContent(
 List<OfdLayer> _parseLayers(
   XmlNode node,
   _ResourceBundle resources,
-  List<String> warnings,
-) {
+  List<String> warnings, {
+  Set<String>? activeCompositeIds,
+}) {
+  final layerEls = <XmlElement>[
+    for (final content in _children(node, 'Content'))
+      ..._children(content, 'Layer'),
+    ..._children(node, 'Layer'),
+  ];
   final layers = <OfdLayer>[];
-  for (final layer in _descendants(node, 'Layer')) {
+  for (final layer in layerEls) {
     final objects = <OfdPageObject>[];
     final layerDrawParamId = _attr(layer, 'DrawParam');
     final inheritedDrawParam = layerDrawParamId == null
@@ -572,6 +674,7 @@ List<OfdLayer> _parseLayers(
         resources,
         warnings,
         inheritedDrawParam: inheritedDrawParam,
+        activeCompositeIds: activeCompositeIds,
       );
       if (object != null) objects.add(object);
     }
@@ -585,8 +688,15 @@ List<OfdLayer> _parseLayers(
   }
   if (layers.isEmpty) {
     final objects = <OfdPageObject>[];
-    for (final child in node.children.whereType<XmlElement>()) {
-      final object = _parseObject(child, resources, warnings);
+    final contentEl = _directChild(node, 'Content');
+    final searchNode = contentEl ?? node;
+    for (final child in searchNode.children.whereType<XmlElement>()) {
+      final object = _parseObject(
+        child,
+        resources,
+        warnings,
+        activeCompositeIds: activeCompositeIds,
+      );
       if (object != null) objects.add(object);
     }
     if (objects.isNotEmpty) {
@@ -601,11 +711,12 @@ OfdPageObject? _parseObject(
   _ResourceBundle resources,
   List<String> warnings, {
   OfdDrawParam? inheritedDrawParam,
+  Set<String>? activeCompositeIds,
 }) {
   final name = element.localName;
   final boundary =
       _parseBoundary(_attr(element, 'Boundary')) ??
-      _parseArea(_element(element, 'Boundary')) ??
+      _parseArea(_directChild(element, 'Boundary')) ??
       const OfdRect(0, 0, 0, 0);
   final common = _parseObjectCommon(
     element,
@@ -647,11 +758,13 @@ OfdPageObject? _parseObject(
           );
         }
       }
+      final rawHScale = double.tryParse(_attr(element, 'HScale') ?? '');
       return OfdTextObject(
         boundary: boundary,
         codes: codes,
         fontId: objFont ?? (codes.isNotEmpty ? codes.first.fontId : null),
         fontSize: double.tryParse(_attr(element, 'Size') ?? '3.5') ?? 3.5,
+        hScale: (rawHScale == null || rawHScale <= 0) ? 1.0 : rawHScale,
         ctm: common.ctm,
         fillColor: common.fillColor,
         strokeColor: common.strokeColor,
@@ -669,7 +782,7 @@ OfdPageObject? _parseObject(
         boundary: boundary,
         abbreviatedData:
             _attr(element, 'AbbreviatedData') ??
-            _element(element, 'AbbreviatedData')?.innerText ??
+            _directChild(element, 'AbbreviatedData')?.innerText ??
             '',
         stroke: _boolAttr(element, 'Stroke', fallback: true),
         fill: _boolAttr(element, 'Fill', fallback: false),
@@ -700,14 +813,22 @@ OfdPageObject? _parseObject(
         drawParam: common.drawParam,
       );
     case 'CompositeObject':
+      final resId = _attr(element, 'ResourceID');
+      final referencedObjects = resId != null &&
+              (activeCompositeIds == null || !activeCompositeIds.contains(resId))
+          ? (resources.compositeUnits[resId] ?? const <OfdPageObject>[])
+          : const <OfdPageObject>[];
+      final inlineChildren = _parseObjectChildren(
+        element,
+        resources,
+        warnings,
+        inheritedDrawParam: _drawParamForCommon(common, resources),
+        activeCompositeIds: activeCompositeIds,
+      );
       return OfdCompositeObject(
         boundary: boundary,
-        objects: _parseObjectChildren(
-          element,
-          resources,
-          warnings,
-          inheritedDrawParam: _drawParamForCommon(common, resources),
-        ),
+        resourceId: resId,
+        objects: [...referencedObjects, ...inlineChildren],
         ctm: common.ctm,
         fillColor: common.fillColor,
         strokeColor: common.strokeColor,
@@ -724,6 +845,7 @@ OfdPageObject? _parseObject(
           resources,
           warnings,
           inheritedDrawParam: _drawParamForCommon(common, resources),
+          activeCompositeIds: activeCompositeIds,
         ),
         ctm: common.ctm,
         fillColor: common.fillColor,
@@ -743,6 +865,7 @@ List<OfdPageObject> _parseObjectChildren(
   _ResourceBundle resources,
   List<String> warnings, {
   OfdDrawParam? inheritedDrawParam,
+  Set<String>? activeCompositeIds,
 }) {
   final objects = <OfdPageObject>[];
   for (final child in element.children.whereType<XmlElement>()) {
@@ -751,6 +874,7 @@ List<OfdPageObject> _parseObjectChildren(
       resources,
       warnings,
       inheritedDrawParam: inheritedDrawParam,
+      activeCompositeIds: activeCompositeIds,
     );
     if (object != null) objects.add(object);
   }
@@ -776,27 +900,23 @@ _parseObjectCommon(
   final resolved = ownDrawParam == null
       ? inheritedDrawParam
       : resources.drawParams[ownDrawParam];
+  final fillEl = _directChild(element, 'FillColor');
   final fill =
-      _parseColorElement(
-        _element(element, 'FillColor'),
-        resources.colorSpaces,
-      ) ??
+      _parseColorElement(fillEl, resources.colorSpaces) ??
       _parseColorValue(
         _attr(element, 'FillColor'),
         colorSpaceType: _colorSpaceType(
-          _attr(_element(element, 'FillColor'), 'ColorSpace'),
+          _attr(fillEl, 'ColorSpace'),
           resources.colorSpaces,
         ),
       );
+  final strokeEl = _directChild(element, 'StrokeColor');
   final stroke =
-      _parseColorElement(
-        _element(element, 'StrokeColor'),
-        resources.colorSpaces,
-      ) ??
+      _parseColorElement(strokeEl, resources.colorSpaces) ??
       _parseColorValue(
         _attr(element, 'StrokeColor'),
         colorSpaceType: _colorSpaceType(
-          _attr(_element(element, 'StrokeColor'), 'ColorSpace'),
+          _attr(strokeEl, 'ColorSpace'),
           resources.colorSpaces,
         ),
       );
@@ -805,8 +925,13 @@ _parseObjectCommon(
       ? (resolved?.alpha ?? 1.0)
       : (rawAlpha > 1 ? rawAlpha / 255.0 : rawAlpha);
 
+  final clipsEl = _directChild(element, 'Clips');
+  final clipElements = <XmlElement>[
+    ..._children(clipsEl, 'Clip'),
+    ..._children(element, 'Clip'),
+  ];
   final clips = <OfdClip>[];
-  for (final clipEl in _descendants(element, 'Clip')) {
+  for (final clipEl in clipElements) {
     final region = _parseBoundary(_attr(clipEl, 'Region'));
     if (region != null) {
       clips.add(
@@ -815,14 +940,14 @@ _parseObjectCommon(
       continue;
     }
     for (final areaEl in _children(clipEl, 'Area')) {
-      final pathEl = _element(areaEl, 'Path');
+      final pathEl = _directChild(areaEl, 'Path');
       if (pathEl != null) {
         final b =
             _parseBoundary(_attr(pathEl, 'Boundary')) ??
             const OfdRect(0, 0, 0, 0);
         final data =
             _attr(pathEl, 'AbbreviatedData') ??
-            _element(pathEl, 'AbbreviatedData')?.innerText;
+            _directChild(pathEl, 'AbbreviatedData')?.innerText;
         clips.add(OfdClip(b, abbreviatedData: data));
       }
     }
@@ -887,24 +1012,26 @@ _RawDrawParam _parseRawDrawParam(
   Map<String, String> colorSpaces,
 ) {
   final rawAlpha = double.tryParse(_attr(element, 'Alpha') ?? '');
+  final strokeEl = _directChild(element, 'StrokeColor');
+  final fillEl = _directChild(element, 'FillColor');
   return _RawDrawParam(
     id: id,
     lineWidth: double.tryParse(_attr(element, 'LineWidth') ?? ''),
     strokeColor:
-        _parseColorElement(_element(element, 'StrokeColor'), colorSpaces) ??
+        _parseColorElement(strokeEl, colorSpaces) ??
         _parseColorValue(
           _attr(element, 'StrokeColor'),
           colorSpaceType: _colorSpaceType(
-            _attr(_element(element, 'StrokeColor'), 'ColorSpace'),
+            _attr(strokeEl, 'ColorSpace'),
             colorSpaces,
           ),
         ),
     fillColor:
-        _parseColorElement(_element(element, 'FillColor'), colorSpaces) ??
+        _parseColorElement(fillEl, colorSpaces) ??
         _parseColorValue(
           _attr(element, 'FillColor'),
           colorSpaceType: _colorSpaceType(
-            _attr(_element(element, 'FillColor'), 'ColorSpace'),
+            _attr(fillEl, 'ColorSpace'),
             colorSpaces,
           ),
         ),
@@ -1053,9 +1180,9 @@ Map<String, List<OfdPageObject>> _parseDocumentAnnotations(
   _ResourceBundle resources,
   List<String> warnings,
 ) {
+  final annotsEl = _directChild(documentRoot, 'Annotations');
   final annotsLoc =
-      _childText(documentRoot, 'Annotations') ??
-      _attr(_element(documentRoot, 'Annotations'), 'BaseLoc');
+      _childText(documentRoot, 'Annotations') ?? _attr(annotsEl, 'BaseLoc');
   if (annotsLoc == null || annotsLoc.isEmpty) return const {};
   final manifestPath = reader.resolve(annotsLoc, base: docBase);
   if (manifestPath == null) return const {};
@@ -1093,7 +1220,7 @@ List<OfdPageObject> _parsePageAnnotations(
   List<String> warnings,
 ) {
   final loc =
-      _attr(_element(pageElement, 'Annotations'), 'BaseLoc') ??
+      _attr(_directChild(pageElement, 'Annotations'), 'BaseLoc') ??
       _attr(pageElement, 'Annotations');
   if (loc == null) return const [];
   final path = reader.resolve(loc, base: basePath);
@@ -1146,10 +1273,13 @@ List<OfdOutlineNode> _parseOutlines(
   XmlElement documentRoot,
   List<OfdPage> pages,
 ) {
-  final outline = _element(documentRoot, 'Outlines');
+  final outline = _directChild(documentRoot, 'Outlines');
   if (outline == null) return const [];
   OfdOutlineNode parse(XmlElement element) {
-    final destEl = _element(element, 'Dest');
+    final actionsEl = _directChild(element, 'Actions');
+    final destEl =
+        (actionsEl == null ? null : _descendants(actionsEl, 'Dest').firstOrNull) ??
+        _directChild(element, 'Dest');
     final pageRef =
         _attr(destEl, 'PageID') ??
         _attr(element, 'Dest') ??
@@ -1158,7 +1288,7 @@ List<OfdOutlineNode> _parseOutlines(
     return OfdOutlineNode(
       title:
           _attr(element, 'Title') ??
-          _element(element, 'Title')?.innerText ??
+          _directChild(element, 'Title')?.innerText ??
           '',
       pageIndex: pageIndex,
       children: [

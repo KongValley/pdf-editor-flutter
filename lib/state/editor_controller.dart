@@ -76,6 +76,8 @@ final class _PageSnapshot extends _UndoEntry {
     required this.viewRotationDeg,
     required this.annotations,
     required this.currentPage,
+    this.ofdSeals = const [],
+    this.ofdOutlines = const [],
   });
 
   final String tempPdfPath;
@@ -85,6 +87,8 @@ final class _PageSnapshot extends _UndoEntry {
   final int viewRotationDeg;
   final List<PdfAnnotationItem> annotations;
   final int currentPage;
+  final List<OfdSealInfo> ofdSeals;
+  final List<OfdOutlineNode> ofdOutlines;
 }
 
 class EditorController extends ChangeNotifier {
@@ -326,7 +330,7 @@ class EditorController extends ChangeNotifier {
         (t) => t.path.toLowerCase() == closingPath.toLowerCase(),
       );
     }
-    await _cleanupWorkFiles();
+    final cleanup = _detachWorkFilesState();
     _undoStack.clear();
     _redoStack.clear();
     _batchStartSnapshot = null;
@@ -363,6 +367,8 @@ class EditorController extends ChangeNotifier {
     _setDirty(false);
     _syncWindowTitle();
     notifyListeners();
+
+    await _deleteWorkTargets(cleanup.workDir, cleanup.bridgePath);
   }
 
   void showToast(String msg, {bool isError = false}) {
@@ -575,7 +581,7 @@ class EditorController extends ChangeNotifier {
     }
   }
 
-  Future<void> _cleanupWorkFiles() async {
+  ({Directory? workDir, String? bridgePath}) _detachWorkFilesState() {
     _undoStack.clear();
     _redoStack.clear();
     _batchStartSnapshot = null;
@@ -583,14 +589,61 @@ class EditorController extends ChangeNotifier {
     _pendingRestoreZoom = null;
     final dir = _workDir;
     _workDir = null;
-    if (dir != null && dir.existsSync()) {
-      await dir.delete(recursive: true).catchError((_) => dir);
-    }
     final bridgePath = _ofdBridgePath;
     _ofdBridgePath = null;
-    if (bridgePath != null) {
-      await File(bridgePath).delete().catchError((_) => File(bridgePath));
+    return (workDir: dir, bridgePath: bridgePath);
+  }
+
+  Future<void> _deleteWorkTargets(
+    Directory? dir,
+    String? bridgePath, {
+    bool deferIfLocked = true,
+  }) async {
+    Future<void> attempt() async {
+      if (dir != null && dir.existsSync()) {
+        await dir.delete(recursive: true).catchError((_) => dir);
+      }
+      if (bridgePath != null && bridgePath != activeRenderPath) {
+        final f = File(bridgePath);
+        if (f.existsSync()) {
+          await f.delete().catchError((_) => f);
+        }
+      }
     }
+
+    await attempt();
+    final stillLocked =
+        (dir != null && dir.existsSync()) ||
+        (bridgePath != null &&
+            bridgePath != activeRenderPath &&
+            File(bridgePath).existsSync());
+    if (deferIfLocked && stillLocked) {
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      await attempt();
+    }
+  }
+
+  void _recordOfdWarnings(List<String> rawWarnings) {
+    final unique = <String>[];
+    final seen = <String>{};
+    for (final w in rawWarnings) {
+      final trimmed = w.trim();
+      if (trimmed.isEmpty || !seen.add(trimmed)) continue;
+      unique.add(trimmed);
+    }
+    ofdWarnings = unique;
+    for (final w in unique) {
+      addProblem('OFD 兼容性', w);
+    }
+  }
+
+  void _remapOfdMetadata(int? Function(int oldPageIndex) mapper) {
+    if (!isOfdSource) return;
+    ofdSeals = [for (final seal in ofdSeals) seal.remapPages(mapper)];
+    _ofdOutlines = [
+      for (final node in _ofdOutlines) node.remapPages(mapper),
+    ];
+    outlineNodes = _convertOfdOutlines(_ofdOutlines, pageCount);
   }
 
   // -------------------------------------------------------------------------
@@ -651,9 +704,9 @@ class EditorController extends ChangeNotifier {
           return false;
         }
 
-        // 重置上一个文档状态
+        // 重置上一个文档状态（先提取旧工作文件路径，待 Viewer 切换卸载后再删除以免 Windows 句柄占用）
         flushPendingInlineEdits();
-        await _cleanupWorkFiles();
+        final prevCleanup = _detachWorkFilesState();
         _undoStack.clear();
         _redoStack.clear();
         _batchStartSnapshot = null;
@@ -677,7 +730,7 @@ class EditorController extends ChangeNotifier {
         sourceFilePath = isOfd ? path : null;
         ofdSeals = bridgeResult?.seals ?? [];
         _ofdOutlines = bridgeResult?.outlines ?? [];
-        ofdWarnings = bridgeResult?.warnings ?? [];
+        ofdWarnings = const [];
         password = attemptPw;
         encrypted = attemptPw != null && attemptPw.isNotEmpty;
         pageCount = inspect.pageCount;
@@ -688,6 +741,9 @@ class EditorController extends ChangeNotifier {
         outlineNodes = bridgeResult == null
             ? []
             : _convertOfdOutlines(_ofdOutlines, pageCount);
+        if (bridgeResult != null && bridgeResult.warnings.isNotEmpty) {
+          _recordOfdWarnings(bridgeResult.warnings);
+        }
 
         // 读取批注：加密文档优先加载已保存的 sidecar（即使已清空为 []），
         // 非加密文档优先使用 PDF 内部 /PdEditorData，并在后台展示剥离副本防止重影。
@@ -750,6 +806,8 @@ class EditorController extends ChangeNotifier {
         _setDirty(false);
         loading = false;
         notifyListeners();
+
+        await _deleteWorkTargets(prevCleanup.workDir, prevCleanup.bridgePath);
 
         await AppDataService.recordRecent(path, resumePage);
         recentFiles = await AppDataService.listRecent();
@@ -1328,6 +1386,8 @@ class EditorController extends ChangeNotifier {
         viewRotationDeg: viewRotationDeg,
         annotations: List.of(annotations),
         currentPage: currentPage,
+        ofdSeals: List.of(ofdSeals),
+        ofdOutlines: List.of(_ofdOutlines),
       ),
     );
     _trimUndoStack();
@@ -1354,6 +1414,11 @@ class EditorController extends ChangeNotifier {
         : List.of(snap.pageRotations);
     viewRotationDeg = 0;
     annotations = List.of(snap.annotations);
+    if (isOfdSource) {
+      ofdSeals = List.of(snap.ofdSeals);
+      _ofdOutlines = List.of(snap.ofdOutlines);
+      outlineNodes = _convertOfdOutlines(_ofdOutlines, pageCount);
+    }
     currentPage = snap.currentPage.clamp(1, math.max(1, pageCount));
     selectedThumbPages.clear();
     selectedIds.clear();
@@ -1383,6 +1448,8 @@ class EditorController extends ChangeNotifier {
           viewRotationDeg: viewRotationDeg,
           annotations: List.of(annotations),
           currentPage: currentPage,
+          ofdSeals: List.of(ofdSeals),
+          ofdOutlines: List.of(_ofdOutlines),
         ),
       );
       final prev = _undoStack.removeLast() as _PageSnapshot;
@@ -1409,6 +1476,8 @@ class EditorController extends ChangeNotifier {
           viewRotationDeg: viewRotationDeg,
           annotations: List.of(annotations),
           currentPage: currentPage,
+          ofdSeals: List.of(ofdSeals),
+          ofdOutlines: List.of(_ofdOutlines),
         ),
       );
       _trimUndoStack();
@@ -1474,6 +1543,7 @@ class EditorController extends ChangeNotifier {
       pageCount = inspect.ok ? inspect.pageCount : res.pageCount;
       pageSizes = inspect.ok ? inspect.pageSizes : pageSizes;
       if (inspect.ok) pageRotations = inspect.pageRotations;
+      _remapOfdMetadata((oldIdx) => pageMap[oldIdx]);
       viewRotationDeg = 0;
       currentPage = currentPage.clamp(1, pageCount);
       selectedThumbPages.clear();
@@ -1570,6 +1640,7 @@ class EditorController extends ChangeNotifier {
       pageCount = inspect.ok ? inspect.pageCount : res.pageCount;
       pageSizes = inspect.ok ? inspect.pageSizes : pageSizes;
       if (inspect.ok) pageRotations = inspect.pageRotations;
+      _remapOfdMetadata((oldIdx) => oldIdx >= insertAt ? oldIdx + 1 : oldIdx);
       viewRotationDeg = 0;
       currentPage = insertAt + 1;
       selectedThumbPages.clear();
@@ -1633,6 +1704,7 @@ class EditorController extends ChangeNotifier {
         pageRotations = inspect.pageRotations;
         pageCount = inspect.pageCount;
       }
+      _remapOfdMetadata((oldIdx) => oldToNew[oldIdx] ?? oldIdx);
       viewRotationDeg = 0;
       currentPage = toIndex + 1;
       selectedThumbPages.clear();
@@ -1741,6 +1813,7 @@ class EditorController extends ChangeNotifier {
     entries,
     required String targetPath,
     required bool openFolderAfter,
+    List<String> tempInputPaths = const [],
   }) async {
     if (entries.length < 2) return false;
     final ok = await runBusy('正在合并 PDF…', () async {
@@ -1793,6 +1866,12 @@ class EditorController extends ChangeNotifier {
           await File(preparedCurrent)
               .delete()
               .catchError((_) => File(preparedCurrent!));
+        }
+        for (final tmpPath in tempInputPaths) {
+          final f = File(tmpPath);
+          if (f.existsSync()) {
+            await f.delete().catchError((_) => f);
+          }
         }
       }
     });
@@ -2372,7 +2451,25 @@ class EditorController extends ChangeNotifier {
     textSearcher.removeListener(_onSearchChanged);
     textSearcher.dispose();
     _disposeLoadedImages();
-    unawaited(_cleanupWorkFiles());
+    final cleanup = _detachWorkFilesState();
+    activeRenderPath = null;
+    if (cleanup.workDir != null && cleanup.workDir!.existsSync()) {
+      try {
+        cleanup.workDir!.deleteSync(recursive: true);
+      } catch (_) {}
+    }
+    if (cleanup.bridgePath != null) {
+      final f = File(cleanup.bridgePath!);
+      if (f.existsSync()) {
+        try {
+          f.deleteSync();
+        } catch (_) {}
+      }
+    }
+    if ((cleanup.workDir != null && cleanup.workDir!.existsSync()) ||
+        (cleanup.bridgePath != null && File(cleanup.bridgePath!).existsSync())) {
+      unawaited(_deleteWorkTargets(cleanup.workDir, cleanup.bridgePath));
+    }
     super.dispose();
   }
 }

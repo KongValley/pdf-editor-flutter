@@ -117,7 +117,11 @@ class _DocumentTabBarState extends State<DocumentTabBar> {
                               activeMarker: ctrl.isTabActive(tab.path) ? _activeTabKey : null,
                               title: tab.title,
                               path: tab.path,
-                              icon: tab.encrypted ? Icons.lock_outline_rounded : Icons.picture_as_pdf_outlined,
+                              icon: tab.encrypted
+                                  ? Icons.lock_outline_rounded
+                                  : p.extension(tab.path).toLowerCase() == '.ofd'
+                                      ? Icons.article_outlined
+                                      : Icons.picture_as_pdf_outlined,
                               active: ctrl.isTabActive(tab.path),
                               dirty: ctrl.isTabActive(tab.path) && ctrl.dirty,
                               onSelect: !ctrl.isBusy && !ctrl.isTabActive(tab.path)

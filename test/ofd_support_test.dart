@@ -18,6 +18,7 @@ import 'package:pdf_editor_flutter/services/ofd/ofd_seal_parser.dart';
 import 'package:pdf_editor_flutter/services/ofd/ofd_to_pdf_bridge.dart';
 import 'package:pdf_editor_flutter/services/pdf_engine_service.dart';
 import 'package:pdf_editor_flutter/state/editor_controller.dart';
+import 'package:pdf_editor_flutter/ui/dialogs/batch_dialogs.dart';
 import 'package:pdf_editor_flutter/ui/dialogs/editor_dialogs.dart';
 import 'package:pdf_editor_flutter/ui/theme/app_theme.dart';
 import 'package:pdf_editor_flutter/ui/widgets/modern_status_bar.dart';
@@ -541,6 +542,262 @@ void main() {
       expect(ctrl.currentPage, 2);
     },
   );
+
+  test('Direct-child XML lookup prevents child Clip/Area/Color hoisting', () async {
+    final result = await const OfdToPdfBridge().convertBytes(
+      _makeScopedClipAndColorOfdFixture(),
+      targetPath: p.join(tempDir.path, 'scoped_xml.pdf'),
+    );
+    final doc = const OfdArchiveParser().parseBytes(
+      _makeScopedClipAndColorOfdFixture(),
+    );
+
+    // Page omitted <Area>; must keep CommonData PageArea (100x100), not child Clip Area (5x5).
+    expect(doc.pages.single.area.width, 100);
+    expect(doc.pages.single.area.height, 100);
+
+    // Parent PageBlock must NOT inherit child Clip or child red FillColor.
+    final block = doc.pages.single.layers.single.objects.single as OfdPageBlock;
+    expect(block.clips, isEmpty);
+    expect(block.fillColor, isNull);
+
+    // Verify rendered PDFium page keeps 100x100mm and unclipped green sibling renders green outside child clip.
+    final pdfDoc = await PdfDocument.openFile(result.pdfPath);
+    try {
+      expect(pdfDoc.pages.single.width, closeTo(OfdGeometry.mmToPt(100), 0.6));
+      final rendered = await pdfDoc.pages.single.render(
+        fullWidth: 400,
+        fullHeight: 400,
+      );
+      expect(rendered, isNotNull);
+      final px = rendered!.pixels;
+      // Sibling green box occupies mm (50..90, 50..90) -> px (200..360, 200..360).
+      var greenPixels = 0;
+      for (var y = 220; y < 340; y++) {
+        for (var x = 220; x < 340; x++) {
+          final i = (y * rendered.width + x) * 4;
+          if (px[i + 1] > 180 && px[i + 2] < 80 && px[i] < 80) greenPixels++;
+        }
+      }
+      expect(greenPixels, greaterThan(5000));
+      rendered.dispose();
+    } finally {
+      await pdfDoc.dispose();
+    }
+  });
+
+  test('Rotated image CTM and CompositeGraphicUnit ResourceID render accurately', () async {
+    final ofdBytes = _makeRotatedImageAndCompositeOfdFixture();
+    final doc = const OfdArchiveParser().parseBytes(ofdBytes);
+    final objects = doc.pages.single.layers.single.objects;
+    expect(objects.whereType<OfdCompositeObject>().single.objects, isNotEmpty);
+
+    final result = await const OfdToPdfBridge().convertBytes(
+      ofdBytes,
+      targetPath: p.join(tempDir.path, 'rotated_image.pdf'),
+    );
+    final pdfDoc = await PdfDocument.openFile(result.pdfPath);
+    try {
+      final rendered = await pdfDoc.pages.single.render(
+        fullWidth: 400,
+        fullHeight: 400,
+      );
+      expect(rendered, isNotNull);
+      final px = rendered!.pixels;
+      // Top-half red / bottom-half blue image rotated 90 deg CW around local box [0,20]x[0,20]
+      // puts red pixels on the RIGHT side (x: 160..200) and blue pixels on the LEFT side (x: 120..160).
+      var rightRed = 0;
+      var leftBlue = 0;
+      for (var y = 120; y < 200; y++) {
+        for (var x = 165; x < 195; x++) {
+          final i = (y * rendered.width + x) * 4;
+          if (px[i + 2] > 180 && px[i + 1] < 80 && px[i] < 80) rightRed++;
+        }
+        for (var x = 125; x < 155; x++) {
+          final i = (y * rendered.width + x) * 4;
+          if (px[i] > 180 && px[i + 2] < 80 && px[i + 1] < 80) leftBlue++;
+        }
+      }
+      expect(rightRed, greaterThan(400));
+      expect(leftBlue, greaterThan(400));
+
+      // CompositeGraphicUnit blue box at (10..50, 60..90) -> px (40..200, 240..360)
+      var compositeBlue = 0;
+      for (var y = 260; y < 340; y++) {
+        for (var x = 60; x < 180; x++) {
+          final i = (y * rendered.width + x) * 4;
+          if (px[i] > 180 && px[i + 2] < 80 && px[i + 1] < 80) compositeBlue++;
+        }
+      }
+      expect(compositeBlue, greaterThan(2000));
+      rendered.dispose();
+    } finally {
+      await pdfDoc.dispose();
+    }
+  });
+
+  test('Per-rune fallback handles OTF/non-TTF bytes, mixed ASCII/CJK, spaces, HScale, and omitted TextCode X/Y', () async {
+    expect(
+      OfdFontResolver.isTrueTypeOutlineFont(Uint8List.fromList([0x4f, 0x54, 0x54, 0x4f, 0, 1, 0, 0, 0, 0, 0, 0])),
+      isFalse,
+    );
+    final result = await const OfdToPdfBridge().convertBytes(
+      _makeMixedFontContinuationOfdFixture(),
+      targetPath: p.join(tempDir.path, 'mixed_font.pdf'),
+    );
+    final pdfDoc = await PdfDocument.openFile(result.pdfPath);
+    try {
+      final text = await pdfDoc.pages.single.loadText();
+      expect(text?.fullText, contains('A'));
+      expect(text?.fullText, contains('B'));
+    } finally {
+      await pdfDoc.dispose();
+    }
+  });
+
+  test('Archive limits reject zip entry flood and broken signature adds warning cleanly', () {
+    final flood = Archive();
+    for (var i = 0; i < OfdArchiveReader.maxArchiveEntries + 1; i++) {
+      flood.addFile(ArchiveFile.bytes('e_$i.txt', const []));
+    }
+    expect(() => OfdArchiveReader(flood), throwsFormatException);
+
+    final brokenSeal = Archive();
+    void add(String name, String value) =>
+        brokenSeal.addFile(ArchiveFile.bytes(name, utf8.encode(value)));
+    add('OFD.xml', '''<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:DocBody><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot><ofd:Signatures>Doc_0/Signs/Signatures.xml</ofd:Signatures></ofd:DocBody>
+</ofd:OFD>''');
+    add('Doc_0/Document.xml', '''<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:CommonData><ofd:PageArea><ofd:PhysicalBox>0 0 100 100</ofd:PhysicalBox></ofd:PageArea></ofd:CommonData>
+  <ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages>
+</ofd:Document>''');
+    add('Doc_0/Pages/Page_0/Content.xml', '<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016"/>');
+    add('Doc_0/Signs/Signatures.xml', '''<ofd:Signatures xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Signature ID="S1" BaseLoc="Sign_0/Signature.xml"/>
+</ofd:Signatures>''');
+    add('Doc_0/Signs/Sign_0/Signature.xml', '<broken-unclosed-xml');
+
+    final parsed = const OfdArchiveParser().parseArchive(
+      OfdArchiveReader(brokenSeal),
+    );
+    expect(parsed.pageCount, 1);
+    expect(parsed.seals, isEmpty);
+    expect(parsed.warnings, isNotEmpty);
+  });
+
+  test('EditorController surfaces OFD warnings, syncs seals/outlines across page edits & undo, and deletes bridge file on close', () async {
+    final brokenResBytes = _makeGovDocOfdWithWarningFixture();
+    final ofdPath = p.join(tempDir.path, 'gov_ops.ofd');
+    await File(ofdPath).writeAsBytes(brokenResBytes, flush: true);
+
+    final ctrl = EditorController();
+    addTearDown(ctrl.dispose);
+
+    expect(await ctrl.openDocument(ofdPath), isTrue);
+    final bridgePath = ctrl.activeRenderPath!;
+    expect(File(bridgePath).existsSync(), isTrue);
+    expect(ctrl.ofdWarnings, isNotEmpty);
+    expect(ctrl.problems.any((pr) => pr.source == 'OFD 兼容性'), isTrue);
+    expect(ctrl.ofdSeals.single.pageNumbers, [1, 2]);
+    expect(ctrl.outlineNodes[1].dest?.pageNumber, 2);
+
+    // Delete page 1 -> seal & outline remap from page 2 to page 1.
+    await ctrl.deletePages([0]);
+    expect(ctrl.pageCount, 1);
+    expect(ctrl.ofdSeals.single.pageNumbers, [1]);
+    expect(ctrl.outlineNodes[1].dest?.pageNumber, 1);
+
+    // Undo restores original 2-page seal & outline destinations.
+    await ctrl.undo();
+    expect(ctrl.pageCount, 2);
+    expect(ctrl.ofdSeals.single.pageNumbers, [1, 2]);
+    expect(ctrl.outlineNodes[1].dest?.pageNumber, 2);
+
+    // Insert blank page after page 1 -> old page 2 shifts to page 3.
+    await ctrl.insertBlankPageAfter(0);
+    expect(ctrl.pageCount, 3);
+    expect(ctrl.ofdSeals.single.pageNumbers, [1, 3]);
+    expect(ctrl.outlineNodes[1].dest?.pageNumber, 3);
+
+    // Move page 1 to index 2 -> seal pages reorder accordingly ([2, 3]).
+    await ctrl.movePage(0, 2);
+    expect(ctrl.ofdSeals.single.pageNumbers, [2, 3]);
+
+    // Closing document removes the temporary OFD bridge PDF file cleanly.
+    await ctrl.closeCurrentDocument();
+    expect(File(bridgePath).existsSync(), isFalse);
+  });
+
+  testWidgets('Merge dialog cleans up temporary OFD bridge PDFs on remove and cancel', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final ofdPath = p.join(tempDir.path, 'merge_temp.ofd');
+    await tester.runAsync(
+      () async => File(ofdPath).writeAsBytes(_makeInvoiceOfdFixture(), flush: true),
+    );
+
+    final beforeNames = Directory.systemTemp
+        .listSync()
+        .whereType<File>()
+        .map((f) => p.basename(f.path))
+        .where((name) => name.startsWith('ofd_bridge_'))
+        .toSet();
+
+    final ctrl = EditorController();
+    addTearDown(ctrl.dispose);
+    late BuildContext rootCtx;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.build(false),
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) {
+              rootCtx = ctx;
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    var dialogDone = false;
+    showMergeDialog(rootCtx, ctrl, initialPaths: [ofdPath])
+        .whenComplete(() => dialogDone = true);
+
+    for (var i = 0; i < 60; i++) {
+      if (find.text('开始合并').evaluate().isNotEmpty) break;
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+    }
+
+    expect(find.byTooltip('移除'), findsOneWidget);
+    await tester.tap(find.byTooltip('移除').first);
+    await tester.pump();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 20 && !dialogDone; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    expect(dialogDone, isTrue);
+
+    final afterNames = Directory.systemTemp
+        .listSync()
+        .whereType<File>()
+        .map((f) => p.basename(f.path))
+        .where((name) => name.startsWith('ofd_bridge_'))
+        .toSet();
+    expect(afterNames.difference(beforeNames), isEmpty);
+  });
 }
 
 Uint8List _makeInvoiceOfdFixture() {
@@ -983,6 +1240,134 @@ Uint8List _makeInheritedFillOfdFixture() {
 </ofd:Page>''',
   );
   return Uint8List.fromList(ZipEncoder().encode(archive));
+}
+
+Uint8List _makeScopedClipAndColorOfdFixture() {
+  final archive = Archive();
+  void add(String name, String value) =>
+      archive.addFile(ArchiveFile.bytes(name, utf8.encode(value)));
+  add('OFD.xml', '''<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:DocBody><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody>
+</ofd:OFD>''');
+  add('Doc_0/Document.xml', '''<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:CommonData><ofd:PageArea><ofd:PhysicalBox>0 0 100 100</ofd:PhysicalBox></ofd:PageArea></ofd:CommonData>
+  <ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages>
+</ofd:Document>''');
+  add('Doc_0/Pages/Page_0/Content.xml', '''<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Content><ofd:Layer ID="1" Type="Body">
+    <ofd:PageBlock Boundary="0 0 100 100">
+      <ofd:PathObject Boundary="5 5 20 20" Fill="true" Stroke="false">
+        <ofd:FillColor Value="255 0 0"/>
+        <ofd:Clips>
+          <ofd:Clip>
+            <ofd:Area><ofd:Path Boundary="0 0 5 5" AbbreviatedData="M 0 0 L 5 0 L 5 5 L 0 5 C"/></ofd:Area>
+          </ofd:Clip>
+        </ofd:Clips>
+        <ofd:AbbreviatedData>M 0 0 L 20 0 L 20 20 L 0 20 C</ofd:AbbreviatedData>
+      </ofd:PathObject>
+      <ofd:PathObject Boundary="50 50 40 40" Fill="true" Stroke="false">
+        <ofd:FillColor Value="0 220 0"/>
+        <ofd:AbbreviatedData>M 0 0 L 40 0 L 40 40 L 0 40 C</ofd:AbbreviatedData>
+      </ofd:PathObject>
+    </ofd:PageBlock>
+  </ofd:Layer></ofd:Content>
+</ofd:Page>''');
+  return Uint8List.fromList(ZipEncoder().encode(archive));
+}
+
+Uint8List _makeRotatedImageAndCompositeOfdFixture() {
+  final archive = Archive();
+  void add(String name, String value) =>
+      archive.addFile(ArchiveFile.bytes(name, utf8.encode(value)));
+
+  // 10x10 PNG: top half red, bottom half blue.
+  final bitmap = img.Image(width: 10, height: 10);
+  img.fillRect(bitmap, x1: 0, y1: 0, x2: 9, y2: 4, color: img.ColorRgba8(240, 10, 10, 255));
+  img.fillRect(bitmap, x1: 0, y1: 5, x2: 9, y2: 9, color: img.ColorRgba8(10, 10, 240, 255));
+  archive.addFile(ArchiveFile.bytes('Doc_0/Res/split.png', img.encodePng(bitmap)));
+
+  add('OFD.xml', '''<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:DocBody><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody>
+</ofd:OFD>''');
+  add('Doc_0/Document.xml', '''<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:CommonData>
+    <ofd:PageArea><ofd:PhysicalBox>0 0 100 100</ofd:PhysicalBox></ofd:PageArea>
+    <ofd:PublicRes>PublicRes.xml</ofd:PublicRes>
+  </ofd:CommonData>
+  <ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages>
+</ofd:Document>''');
+  add('Doc_0/PublicRes.xml', '''<ofd:Res xmlns:ofd="http://www.ofdspec.org/2016" BaseLoc="Res">
+  <ofd:MultiMedias><ofd:MultiMedia ID="M1" Type="Image" MediaFile="split.png"/></ofd:MultiMedias>
+  <ofd:CompositeGraphicUnits>
+    <ofd:CompositeGraphicUnit ID="CG1" Width="40" Height="30">
+      <ofd:Content>
+        <ofd:Layer ID="1">
+          <ofd:PathObject Boundary="0 0 40 30" Fill="true" Stroke="false">
+            <ofd:FillColor Value="0 20 240"/>
+            <ofd:AbbreviatedData>M 0 0 L 40 0 L 40 30 L 0 30 C</ofd:AbbreviatedData>
+          </ofd:PathObject>
+        </ofd:Layer>
+      </ofd:Content>
+    </ofd:CompositeGraphicUnit>
+  </ofd:CompositeGraphicUnits>
+</ofd:Res>''');
+  // Rotate 90 deg CW inside [0,20]x[0,20]: (0,0)->(20,0), (1,0)->(20,20), (0,1)->(0,0).
+  add('Doc_0/Pages/Page_0/Content.xml', '''<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Content><ofd:Layer ID="1" Type="Body">
+    <ofd:ImageObject Boundary="30 30 20 20" ResourceID="M1" CTM="0 20 -20 0 20 0"/>
+    <ofd:CompositeObject Boundary="10 60 40 30" ResourceID="CG1"/>
+  </ofd:Layer></ofd:Content>
+</ofd:Page>''');
+  return Uint8List.fromList(ZipEncoder().encode(archive));
+}
+
+Uint8List _makeMixedFontContinuationOfdFixture() {
+  final archive = Archive();
+  void add(String name, String value) =>
+      archive.addFile(ArchiveFile.bytes(name, utf8.encode(value)));
+  // Mock embedded OTTO CFF bytes that must safely fall back instead of crashing TtfWriter.
+  archive.addFile(ArchiveFile.bytes('Doc_0/Res/fake.otf', Uint8List.fromList([0x4f, 0x54, 0x54, 0x4f, 0, 1, 0, 0, 0, 0, 0, 0])));
+  add('OFD.xml', '''<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:DocBody><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody>
+</ofd:OFD>''');
+  add('Doc_0/Document.xml', '''<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:CommonData>
+    <ofd:PageArea><ofd:PhysicalBox>0 0 120 80</ofd:PhysicalBox></ofd:PageArea>
+    <ofd:PublicRes>PublicRes.xml</ofd:PublicRes>
+  </ofd:CommonData>
+  <ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages>
+</ofd:Document>''');
+  add('Doc_0/PublicRes.xml', '''<ofd:Res xmlns:ofd="http://www.ofdspec.org/2016" BaseLoc="Res">
+  <ofd:Fonts>
+    <ofd:Font ID="F1" FontName="Courier New" FontFile="fake.otf"/>
+  </ofd:Fonts>
+</ofd:Res>''');
+  add('Doc_0/Pages/Page_0/Content.xml', '''<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Content><ofd:Layer ID="1" Type="Body">
+    <ofd:TextObject Boundary="10 10 100 30" Font="F1" Size="6" HScale="0.7">
+      <ofd:TextCode X="0" Y="8">A 测试</ofd:TextCode>
+      <ofd:TextCode>B</ofd:TextCode>
+    </ofd:TextObject>
+  </ofd:Layer></ofd:Content>
+</ofd:Page>''');
+  return Uint8List.fromList(ZipEncoder().encode(archive));
+}
+
+Uint8List _makeGovDocOfdWithWarningFixture() {
+  final baseZip = ZipDecoder().decodeBytes(_makeGovDocOfdFixture());
+  final out = Archive();
+  for (final file in baseZip) {
+    if (file.name == 'Doc_0/Document.xml') {
+      final xmlStr = utf8.decode(file.content).replaceFirst(
+        '<ofd:PublicRes>PublicRes.xml</ofd:PublicRes>',
+        '<ofd:PublicRes>PublicRes.xml</ofd:PublicRes><ofd:DocumentRes>MissingRes.xml</ofd:DocumentRes>',
+      );
+      out.addFile(ArchiveFile.bytes(file.name, utf8.encode(xmlStr)));
+    } else {
+      out.addFile(ArchiveFile.bytes(file.name, Uint8List.fromList(file.content)));
+    }
+  }
+  return Uint8List.fromList(ZipEncoder().encode(out));
 }
 
 ({int left, int top, int right, int bottom})? _darkPixelBounds(

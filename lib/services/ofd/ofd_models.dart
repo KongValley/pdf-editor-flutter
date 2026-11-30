@@ -165,6 +165,7 @@ class OfdTextObject extends OfdPageObject {
     required this.codes,
     this.fontId,
     this.fontSize = 3.5,
+    this.hScale = 1.0,
     super.ctm,
     super.fillColor,
     super.strokeColor,
@@ -177,6 +178,7 @@ class OfdTextObject extends OfdPageObject {
   final List<OfdTextCode> codes;
   final String? fontId;
   final double fontSize;
+  final double hScale;
 
   String get text => codes.map((c) => c.text).join();
 }
@@ -226,6 +228,7 @@ class OfdImageObject extends OfdPageObject {
 class OfdCompositeObject extends OfdPageObject {
   const OfdCompositeObject({
     required super.boundary,
+    this.resourceId,
     this.objects = const [],
     super.ctm,
     super.fillColor,
@@ -236,6 +239,7 @@ class OfdCompositeObject extends OfdPageObject {
     super.drawParam,
   });
 
+  final String? resourceId;
   final List<OfdPageObject> objects;
 }
 
@@ -305,6 +309,15 @@ class OfdOutlineNode {
   final String title;
   final int? pageIndex;
   final List<OfdOutlineNode> children;
+
+  OfdOutlineNode remapPages(int? Function(int oldPageIndex) mapper) {
+    final mapped = pageIndex == null ? null : mapper(pageIndex!);
+    return OfdOutlineNode(
+      title: title,
+      pageIndex: mapped,
+      children: [for (final child in children) child.remapPages(mapper)],
+    );
+  }
 }
 
 class OfdStampAnnot {
@@ -321,6 +334,15 @@ class OfdStampAnnot {
   final OfdRect? clip;
 
   int? get pageNumber => pageIndex == null ? null : pageIndex! + 1;
+
+  OfdStampAnnot copyWith({int? pageIndex, bool clearPageIndex = false}) {
+    return OfdStampAnnot(
+      boundary: boundary,
+      pageRefId: pageRefId,
+      pageIndex: clearPageIndex ? null : (pageIndex ?? this.pageIndex),
+      clip: clip,
+    );
+  }
 }
 
 class OfdSealInfo {
@@ -358,6 +380,48 @@ class OfdSealInfo {
   int? get pageRef => pageNumbers.isEmpty ? null : pageNumbers.first;
   OfdRect? get boundary => stamps.isEmpty ? null : stamps.first.boundary;
   OfdRect? get clip => stamps.isEmpty ? null : stamps.first.clip;
+
+  OfdSealInfo remapPages(int? Function(int oldPageIndex) mapper) {
+    final mappedStamps = <OfdStampAnnot>[];
+    final nextPages = <int>{};
+    if (stamps.isNotEmpty) {
+      for (final stamp in stamps) {
+        final oldIdx = stamp.pageIndex;
+        if (oldIdx == null) {
+          mappedStamps.add(stamp);
+          continue;
+        }
+        final mappedIdx = mapper(oldIdx);
+        if (mappedIdx != null) {
+          mappedStamps.add(stamp.copyWith(pageIndex: mappedIdx));
+          nextPages.add(mappedIdx + 1);
+        }
+      }
+    } else {
+      for (final pNum in pageNumbers) {
+        final mappedIdx = mapper(pNum - 1);
+        if (mappedIdx != null) {
+          nextPages.add(mappedIdx + 1);
+        }
+      }
+    }
+    final sortedPages = nextPages.toList()..sort();
+    return OfdSealInfo(
+      sealId: sealId,
+      sealName: sealName,
+      signerName: signerName,
+      providerName: providerName,
+      signTime: signTime,
+      validFrom: validFrom,
+      validTo: validTo,
+      formatType: formatType,
+      pageNumbers: sortedPages,
+      stamps: mappedStamps,
+      rawNote: rawNote,
+      pictureBytes: pictureBytes,
+      nestedOfdDoc: nestedOfdDoc,
+    );
+  }
 }
 
 class OfdDocument {

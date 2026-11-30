@@ -80,7 +80,18 @@ void main() {
           BorderRadius.circular(AppTheme.panelRadius),
           reason: 'Dialog(dark=$dark) 必须使用 AppTheme.panelRadius',
         );
+        final menuShape = theme.menuTheme.style?.shape?.resolve({})
+            as RoundedRectangleBorder?;
+        expect(
+          menuShape?.borderRadius,
+          BorderRadius.circular(AppTheme.panelRadius),
+          reason: 'Menu(dark=$dark) 必须使用 AppTheme.panelRadius',
+        );
       }
+
+      final compact = AppTheme.compactInputDecoration(AppColors.light);
+      expect(compact.errorBorder, isA<OutlineInputBorder>());
+      expect(compact.focusedErrorBorder, isA<OutlineInputBorder>());
     });
   });
 

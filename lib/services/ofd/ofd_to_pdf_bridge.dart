@@ -106,7 +106,10 @@ Future<OfdBridgeResult> _renderInIsolate(_RenderInput input) async {
   final fonts = <String, PdfTtfFont>{};
   for (final entry in input.fontBytes.entries) {
     try {
-      fonts[entry.key] = PdfTtfFont(pdf, ByteData.sublistView(entry.value));
+      final parsed = PdfTtfFont(pdf, ByteData.sublistView(entry.value));
+      if (parsed.font.glyphOffsets.isNotEmpty) {
+        fonts[entry.key] = parsed;
+      }
     } catch (_) {}
   }
   final warnings = [...input.document.warnings];
@@ -461,6 +464,29 @@ void _renderObject(
   graphics.restoreContext();
 }
 
+bool _isPdfFontRuneUsable(PdfTtfFont font, int rune) {
+  if (!font.isRuneSupported(rune)) return false;
+  final glyphIndex = font.font.charToGlyphIndexMap[rune];
+  if (glyphIndex == null) return false;
+  return glyphIndex >= 0 && glyphIndex < font.font.glyphOffsets.length;
+}
+
+PdfTtfFont? _pickFontForRune(
+  int rune,
+  PdfTtfFont primary,
+  PdfTtfFont? fallback,
+  Map<String, PdfTtfFont> allFonts,
+) {
+  if (_isPdfFontRuneUsable(primary, rune)) return primary;
+  if (fallback != null && _isPdfFontRuneUsable(fallback, rune)) {
+    return fallback;
+  }
+  for (final candidate in allFonts.values) {
+    if (_isPdfFontRuneUsable(candidate, rune)) return candidate;
+  }
+  return null;
+}
+
 void _renderText(
   PdfGraphics graphics,
   OfdTextObject text,
@@ -470,40 +496,63 @@ void _renderText(
   List<String> warnings,
 ) {
   final glyphTransform = _textGlyphTransform(transform);
+  final fallbackFont =
+      fonts[_defaultFontKey] ?? (fonts.isEmpty ? null : fonts.values.first);
+  final hScale = text.hScale != 1.0 ? text.hScale : null;
+  var cursorX = 0.0;
+  var cursorY = text.fontSize * 0.85;
+
   for (final code in text.codes) {
     if (code.text.isEmpty) continue;
     final id = code.fontId ?? text.fontId;
-    final font =
+    final primaryFont =
         (id == null ? null : fonts['$fontPrefix$id']) ??
         (id == null ? null : fonts[id]) ??
-        fonts[_defaultFontKey] ??
-        (fonts.isEmpty ? null : fonts.values.first);
-    if (font == null) {
+        fallbackFont;
+    if (primaryFont == null) {
       warnings.add('文字对象缺少可嵌入字体：${id ?? ''}');
       continue;
     }
 
-    var localX = code.x ?? 0.0;
-    var localY = code.y ?? (text.fontSize * 0.85);
+    var localX = code.x ?? cursorX;
+    var localY = code.y ?? cursorY;
     final runes = code.text.runes.toList();
     for (var i = 0; i < runes.length; i++) {
-      final ch = String.fromCharCode(runes[i]);
-      graphics.saveContext();
-      graphics.setTransform(glyphTransform);
-      graphics.drawString(font, text.fontSize, ch, localX, -localY);
-      graphics.restoreContext();
+      final rune = runes[i];
+      final targetFont = _pickFontForRune(rune, primaryFont, fallbackFont, fonts);
+      if (targetFont != null) {
+        final ch = String.fromCharCode(rune);
+        graphics.saveContext();
+        graphics.setTransform(glyphTransform);
+        graphics.drawString(
+          targetFont,
+          text.fontSize,
+          ch,
+          localX,
+          -localY,
+          scale: hScale,
+        );
+        graphics.restoreContext();
+      } else if (rune > 0x20) {
+        final msg = '字体缺少字形 U+${rune.toRadixString(16).toUpperCase().padLeft(4, '0')}';
+        if (!warnings.contains(msg)) {
+          warnings.add(msg);
+        }
+      }
 
       if (i < code.deltaX.length) {
         localX += code.deltaX[i];
       } else {
         // Fallback advance width in mm when DeltaX is omitted or shorter.
-        final isAscii = runes[i] < 0x80;
+        final isAscii = rune < 0x80;
         localX += isAscii ? text.fontSize * 0.52 : text.fontSize;
       }
       if (i < code.deltaY.length) {
         localY += code.deltaY[i];
       }
     }
+    cursorX = localX;
+    cursorY = localY;
   }
 }
 
@@ -635,18 +684,42 @@ void _renderImage(
     );
     // GB/T 33190 maps unit image space [0,1]x[0,1] through CTM inside Boundary.
     // When CTM is identity, fill the full Boundary box directly.
-    final localRect = image.ctm.isIdentity
-        ? OfdRect(0, 0, image.boundary.width, image.boundary.height)
-        : OfdGeometry.transformRect(image.ctm, const OfdRect(0, 0, 1, 1));
-    final rect = boundaryTransform.pdfRect(localRect);
-    if (rect.width <= 0 || rect.height <= 0) return;
-    graphics.drawImage(
-      pdfImage,
-      rect.left,
-      rect.pdfBottom,
-      rect.width,
-      rect.height,
+    final imgMatrix = image.ctm.isIdentity
+        ? OfdMatrix(image.boundary.width, 0, 0, image.boundary.height, 0, 0)
+        : image.ctm;
+    final imgTransform = boundaryTransform.withMatrix(imgMatrix);
+    final bl = imgTransform.point(const OfdPoint(0, 1));
+    final br = imgTransform.point(const OfdPoint(1, 1));
+    final tl = imgTransform.point(const OfdPoint(0, 0));
+    final col0x = br.x - bl.x;
+    final col0y = br.y - bl.y;
+    final col1x = tl.x - bl.x;
+    final col1y = tl.y - bl.y;
+    if ((col0x * col1y - col0y * col1x).abs() < 1e-6) return;
+
+    graphics.saveContext();
+    graphics.setTransform(
+      Matrix4(
+        col0x,
+        col0y,
+        0,
+        0,
+        col1x,
+        col1y,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        bl.x,
+        bl.y,
+        0,
+        1,
+      ),
     );
+    graphics.drawImage(pdfImage, 0, 0, 1, 1);
+    graphics.restoreContext();
   } catch (e) {
     warnings.add('图片对象渲染失败：$e');
   }

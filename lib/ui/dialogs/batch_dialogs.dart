@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -101,6 +102,16 @@ Future<void> showMergeDialog(
   var userEditedOutName = false;
   var openFolderAfter = true;
 
+  final createdTemps = <String>{};
+  Future<void> deleteTempPath(String? path) async {
+    if (path == null) return;
+    createdTemps.remove(path);
+    final f = File(path);
+    if (f.existsSync()) {
+      await f.delete().catchError((_) => f);
+    }
+  }
+
   Future<void> addPdfPath(String path) async {
     var inspectPath = path;
     String? bridgeTemp;
@@ -109,6 +120,7 @@ Future<void> showMergeDialog(
         final bridged = await const OfdToPdfBridge().convertFile(path);
         inspectPath = bridged.pdfPath;
         bridgeTemp = inspectPath;
+        createdTemps.add(bridgeTemp);
       } catch (e) {
         controller.showToast(
           '无法读取 ${p.basename(path)}：$e',
@@ -117,42 +129,51 @@ Future<void> showMergeDialog(
         return;
       }
     }
-    String? pw;
-    var wrongPw = false;
-    while (true) {
-      final info =
-          await PdfEngineService.inspectDocument(inspectPath, password: pw);
-      if (info.passwordRequired) {
-        if (!context.mounted) return;
-        pw = await showPasswordPromptDialog(context, wrongPassword: wrongPw);
-        if (pw == null) return;
-        wrongPw = true;
-        continue;
-      }
-      if (!info.ok) {
-        controller.showToast(
-          '无法读取 ${p.basename(path)}：${info.error ?? ""}',
-          isError: true,
-        );
+    var adopted = false;
+    try {
+      String? pw;
+      var wrongPw = false;
+      while (true) {
+        final info =
+            await PdfEngineService.inspectDocument(inspectPath, password: pw);
+        if (info.passwordRequired) {
+          if (!context.mounted) return;
+          pw = await showPasswordPromptDialog(context, wrongPassword: wrongPw);
+          if (pw == null) return;
+          wrongPw = true;
+          continue;
+        }
+        if (!info.ok) {
+          controller.showToast(
+            '无法读取 ${p.basename(path)}：${info.error ?? ""}',
+            isError: true,
+          );
+          return;
+        }
+        entries.add(_MergeEntry(
+          path: inspectPath,
+          pageCount: info.pageCount,
+          password: pw,
+          displayPath: path,
+          tempPath: bridgeTemp,
+        ));
+        adopted = true;
+        if (!userPickedDir && outputDir.isEmpty) {
+          outputDir = p.dirname(path);
+        }
+        if (!userEditedOutName && !hasCurrent && entries.length == 1) {
+          outNameCtrl.text = '${p.basenameWithoutExtension(path)}-合并.pdf';
+        }
         return;
       }
-      entries.add(_MergeEntry(
-        path: inspectPath,
-        pageCount: info.pageCount,
-        password: pw,
-        displayPath: path,
-        tempPath: bridgeTemp,
-      ));
-      if (!userPickedDir && outputDir.isEmpty) {
-        outputDir = p.dirname(path);
+    } finally {
+      if (!adopted && bridgeTemp != null) {
+        await deleteTempPath(bridgeTemp);
       }
-      if (!userEditedOutName && !hasCurrent && entries.length == 1) {
-        outNameCtrl.text = '${p.basenameWithoutExtension(path)}-合并.pdf';
-      }
-      return;
     }
   }
 
+  var mergeStarted = false;
   try {
     for (final path in initialPaths) {
       await addPdfPath(path);
@@ -393,9 +414,18 @@ Future<void> showMergeDialog(
                                           icon: Icons.close_rounded,
                                           tooltip: '移除',
                                           danger: true,
-                                          onTap: () => setState(() {
-                                            entries.removeAt(idx).dispose();
-                                          }),
+                                          onTap: () {
+                                            late _MergeEntry removed;
+                                            setState(() {
+                                              removed = entries.removeAt(idx);
+                                            });
+                                            removed.dispose();
+                                            if (removed.tempPath != null) {
+                                              unawaited(
+                                                deleteTempPath(removed.tempPath),
+                                              );
+                                            }
+                                          },
                                         ),
                                       ],
                                     ],
@@ -488,11 +518,18 @@ Future<void> showMergeDialog(
                           }
                           final target =
                               PdfEngineService.uniquePath(outputDir, name);
+                          mergeStarted = true;
+                          final specsSnapshot = List.of(specs);
+                          final tempInputs = [
+                            for (final e in entries)
+                              if (e.tempPath != null) e.tempPath!,
+                          ];
                           Navigator.of(ctx).pop();
                           await controller.mergeDocuments(
-                            entries: specs,
+                            entries: specsSnapshot,
                             targetPath: target,
                             openFolderAfter: openFolderAfter,
+                            tempInputPaths: tempInputs,
                           );
                         }
                       : null,
@@ -505,10 +542,21 @@ Future<void> showMergeDialog(
       ),
     );
   } finally {
+    final retainedTemps = mergeStarted
+        ? {
+            for (final e in entries)
+              if (e.tempPath != null) e.tempPath!,
+          }
+        : const <String>{};
     for (final e in entries) {
       e.dispose();
-      if (e.tempPath != null) {
-        await File(e.tempPath!).delete().catchError((_) => File(e.tempPath!));
+      if (!retainedTemps.contains(e.tempPath)) {
+        await deleteTempPath(e.tempPath);
+      }
+    }
+    for (final orphanPath in createdTemps.toList()) {
+      if (!retainedTemps.contains(orphanPath)) {
+        await deleteTempPath(orphanPath);
       }
     }
     outNameCtrl.dispose();
@@ -520,12 +568,14 @@ class _SplitEntry {
     required this.path,
     required this.pageCount,
     this.isCurrent = false,
+    this.tempPath,
   })  : rangeCtrl = TextEditingController(text: '1-$pageCount'),
         maxPagesCtrl = TextEditingController(text: '5');
 
   final String path;
   final int pageCount;
   final bool isCurrent;
+  final String? tempPath;
   bool included = true;
   bool byMaxPages = true;
   final TextEditingController rangeCtrl;
@@ -549,6 +599,16 @@ Future<void> showSplitDialog(
       isCurrent: true,
     ),
   ];
+  final createdSplitTemps = <String>{};
+  Future<void> deleteSplitTemp(String? path) async {
+    if (path == null) return;
+    createdSplitTemps.remove(path);
+    final f = File(path);
+    if (f.existsSync()) {
+      await f.delete().catchError((_) => f);
+    }
+  }
+
   var outputDir = p.dirname(controller.filePath!);
   var includeAnnotations = true;
   var openFolderAfter = true;
@@ -593,12 +653,18 @@ Future<void> showSplitDialog(
               chunks = splitPageSegments(parsed);
             }
             tasks.add(SplitTaskInput(
-              path: e.isCurrent ? controller.activeRenderPath! : e.path,
+              path: e.isCurrent
+                  ? controller.activeRenderPath!
+                  : (e.tempPath ?? e.path),
               chunks: chunks,
               password: e.isCurrent ? controller.password : null,
               annotations: e.isCurrent ? controller.annotations : null,
               isCurrentDoc: e.isCurrent,
-              outputStem: e.isCurrent ? controller.fileStem : null,
+              outputStem: e.isCurrent
+                  ? controller.fileStem
+                  : (e.tempPath != null
+                      ? p.basenameWithoutExtension(e.path)
+                      : null),
             ));
             valid = true;
           }
@@ -613,7 +679,7 @@ Future<void> showSplitDialog(
               title: DesktopDialogHeader(
                 icon: Icons.call_split_rounded,
                 title: '批量拆分 PDF',
-                subtitle: '支持按固定页数或按连续页段拆分为多份文档',
+                subtitle: '支持按固定页数或按连续页段拆分为多份 PDF（兼容 OFD 源文件）',
                 onClose: running ? null : () => Navigator.of(ctx).pop(),
               ),
               content: SizedBox(
@@ -636,15 +702,34 @@ Future<void> showSplitDialog(
                                 onPressed: () async {
                                   final picked = await FilePicker.pickFiles(
                                     type: FileType.custom,
-                                    allowedExtensions: ['pdf'],
+                                    allowedExtensions: ['pdf', 'ofd'],
                                   );
                                   if (picked.isEmpty) return;
                                   for (final f in picked) {
                                     if (f.path == null) continue;
+                                    var inspectPath = f.path!;
+                                    String? bridgeTemp;
+                                    if (p.extension(f.path!).toLowerCase() ==
+                                        '.ofd') {
+                                      try {
+                                        final bridged = await const OfdToPdfBridge()
+                                            .convertFile(f.path!);
+                                        inspectPath = bridged.pdfPath;
+                                        bridgeTemp = inspectPath;
+                                        createdSplitTemps.add(bridgeTemp);
+                                      } catch (e) {
+                                        controller.showToast(
+                                          '无法读取 ${p.basename(f.path!)}：$e',
+                                          isError: true,
+                                        );
+                                        continue;
+                                      }
+                                    }
                                     final info =
                                         await PdfEngineService.inspectDocument(
-                                            f.path!);
+                                            inspectPath);
                                     if (!info.ok) {
+                                      await deleteSplitTemp(bridgeTemp);
                                       controller.showToast(
                                         '无法读取 ${p.basename(f.path!)}：${info.error ?? ""}',
                                         isError: true,
@@ -654,25 +739,37 @@ Future<void> showSplitDialog(
                                     entries.add(_SplitEntry(
                                       path: f.path!,
                                       pageCount: info.pageCount,
+                                      tempPath: bridgeTemp,
                                     ));
                                   }
                                   if (!ctx.mounted) return;
                                   setState(() {});
                                 },
                                 icon: const Icon(Icons.add_rounded, size: 17),
-                                label: const Text('添加 PDF 文件'),
+                                label: const Text('添加 PDF / OFD 文件'),
                               ),
                               const Spacer(),
                               TextButton(
                                 onPressed: entries.any((e) => e.included)
-                                    ? () => setState(() {
-                                          for (final e in entries
-                                              .where((e) => e.included)) {
+                                    ? () {
+                                        final removed = entries
+                                            .where((e) => e.included)
+                                            .toList();
+                                        setState(() {
+                                          for (final e in removed) {
                                             e.dispose();
                                           }
                                           entries
                                               .removeWhere((e) => e.included);
-                                        })
+                                        });
+                                        for (final e in removed) {
+                                          if (e.tempPath != null) {
+                                            unawaited(
+                                              deleteSplitTemp(e.tempPath),
+                                            );
+                                          }
+                                        }
+                                      }
                                     : null,
                                 child: const Text('移除已选'),
                               ),
@@ -692,7 +789,7 @@ Future<void> showSplitDialog(
                                     ),
                                     child: Center(
                                       child: Text(
-                                        '暂无待拆分文件，请点击上方「添加 PDF 文件」',
+                                        '暂无待拆分文件，请点击上方「添加 PDF / OFD 文件」',
                                         style: TextStyle(
                                           fontSize: AppTypography.body,
                                           color: c.mutedText,
@@ -795,9 +892,21 @@ Future<void> showSplitDialog(
                                               icon: Icons.close_rounded,
                                               tooltip: '移除',
                                               danger: true,
-                                              onTap: () => setState(() {
-                                                entries.removeAt(idx).dispose();
-                                              }),
+                                              onTap: () {
+                                                late _SplitEntry removed;
+                                                setState(() {
+                                                  removed =
+                                                      entries.removeAt(idx);
+                                                });
+                                                removed.dispose();
+                                                if (removed.tempPath != null) {
+                                                  unawaited(
+                                                    deleteSplitTemp(
+                                                      removed.tempPath,
+                                                    ),
+                                                  );
+                                                }
+                                              },
                                             ),
                                           ],
                                         ),
@@ -942,6 +1051,10 @@ Future<void> showSplitDialog(
   } finally {
     for (final e in entries) {
       e.dispose();
+      await deleteSplitTemp(e.tempPath);
+    }
+    for (final orphanPath in createdSplitTemps.toList()) {
+      await deleteSplitTemp(orphanPath);
     }
   }
 }
