@@ -19,8 +19,10 @@
 #include <wrl/wrappers/corewrappers.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <cwctype>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -386,10 +388,25 @@ struct PrintSession {
   std::wstring printer_name;
   WORD copies = 1;
   bool collate = false;
+  HANDLE h_printer = nullptr;
+  DEVMODEW* locked_devmode = nullptr;
+  short current_orient = 0;
+  std::mutex page_mutex;
+  std::atomic<bool> doc_ended{false};
 };
+
+std::map<std::string, std::shared_ptr<PrintSession>> g_stream_sessions;
 
 void FreePrintSessionHandles(PrintSession* session) {
   if (!session) return;
+  if (session->h_printer) {
+    ClosePrinter(session->h_printer);
+    session->h_printer = nullptr;
+  }
+  if (session->locked_devmode && session->h_devmode) {
+    GlobalUnlock(session->h_devmode);
+    session->locked_devmode = nullptr;
+  }
   if (session->h_devmode) {
     GlobalFree(session->h_devmode);
     session->h_devmode = nullptr;
@@ -434,6 +451,119 @@ void ApplyPrinterOrientation(HDC hdc,
                         devmode, DM_IN_BUFFER | DM_OUT_BUFFER);
   }
   ResetDCW(hdc, devmode);
+}
+
+bool SpoolSinglePageToHdc(HDC hdc,
+                          DEVMODEW* devmode,
+                          HANDLE h_printer,
+                          const std::wstring& printer_name,
+                          short* current_orient,
+                          const PrintPageFile& page,
+                          std::string* out_err_msg) {
+  if (devmode) {
+    short target_orient = page.width_pt > page.height_pt
+                              ? DMORIENT_LANDSCAPE
+                              : DMORIENT_PORTRAIT;
+    if (target_orient != *current_orient ||
+        (devmode->dmFields & DM_ORIENTATION) == 0) {
+      ApplyPrinterOrientation(hdc, devmode, h_printer, printer_name,
+                              target_orient);
+      *current_orient = target_orient;
+    }
+  }
+
+  if (StartPage(hdc) <= 0) {
+    *out_err_msg = "StartPage 失败";
+    return false;
+  }
+
+  std::ifstream ifs(page.raw_path, std::ios::binary);
+  int32_t img_w = 0;
+  int32_t img_h = 0;
+  ifs.read(reinterpret_cast<char*>(&img_w), sizeof(img_w));
+  ifs.read(reinterpret_cast<char*>(&img_h), sizeof(img_h));
+  if (!ifs || img_w <= 0 || img_h <= 0) {
+    EndPage(hdc);
+    *out_err_msg = "读取打印页面位图失败";
+    return false;
+  }
+  const size_t pixel_bytes =
+      static_cast<size_t>(img_w) * static_cast<size_t>(img_h) * 4;
+  std::vector<uint8_t> pixels(pixel_bytes);
+  ifs.read(reinterpret_cast<char*>(pixels.data()),
+           static_cast<std::streamsize>(pixel_bytes));
+  if (!ifs) {
+    EndPage(hdc);
+    *out_err_msg = "打印页面位图数据不完整";
+    return false;
+  }
+
+  // 转 bottom-up 24bpp BGR (DWORD 对齐)，兼容各类 PCL/PS/老旧 GDI 打印驱动
+  const size_t bgr_stride =
+      (static_cast<size_t>(img_w) * 3 + 3) & ~static_cast<size_t>(3);
+  std::vector<uint8_t> bgr24(bgr_stride * static_cast<size_t>(img_h), 0);
+  for (int y = 0; y < img_h; ++y) {
+    const size_t src_row = static_cast<size_t>(y) * img_w * 4;
+    const size_t dst_row =
+        static_cast<size_t>(img_h - 1 - y) * bgr_stride;
+    for (int x = 0; x < img_w; ++x) {
+      const size_t si = src_row + static_cast<size_t>(x) * 4;
+      const size_t di = dst_row + static_cast<size_t>(x) * 3;
+      const uint8_t a = pixels[si + 3];
+      if (a == 255) {
+        bgr24[di] = pixels[si];
+        bgr24[di + 1] = pixels[si + 1];
+        bgr24[di + 2] = pixels[si + 2];
+      } else {
+        const uint32_t inv_a = 255 - a;
+        bgr24[di] = static_cast<uint8_t>(
+            (static_cast<uint32_t>(pixels[si]) * a + 255 * inv_a) / 255);
+        bgr24[di + 1] = static_cast<uint8_t>(
+            (static_cast<uint32_t>(pixels[si + 1]) * a + 255 * inv_a) / 255);
+        bgr24[di + 2] = static_cast<uint8_t>(
+            (static_cast<uint32_t>(pixels[si + 2]) * a + 255 * inv_a) / 255);
+      }
+    }
+  }
+
+  const int page_w = std::max(1, GetDeviceCaps(hdc, HORZRES));
+  const int page_h = std::max(1, GetDeviceCaps(hdc, VERTRES));
+  const int dpi_x = std::max(1, GetDeviceCaps(hdc, LOGPIXELSX));
+  const int dpi_y = std::max(1, GetDeviceCaps(hdc, LOGPIXELSY));
+  const double phys_w_in = static_cast<double>(page_w) / dpi_x;
+  const double phys_h_in = static_cast<double>(page_h) / dpi_y;
+  const double inch_scale =
+      std::min(phys_w_in / img_w, phys_h_in / img_h);
+  const int dst_w =
+      std::max(1, static_cast<int>(std::lround(img_w * inch_scale * dpi_x)));
+  const int dst_h =
+      std::max(1, static_cast<int>(std::lround(img_h * inch_scale * dpi_y)));
+  const int dst_x = (page_w - dst_w) / 2;
+  const int dst_y = (page_h - dst_h) / 2;
+
+  BITMAPINFO bmi{};
+  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = img_w;
+  bmi.bmiHeader.biHeight = img_h;
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 24;
+  bmi.bmiHeader.biCompression = BI_RGB;
+
+  SetStretchBltMode(hdc, HALFTONE);
+  SetBrushOrgEx(hdc, 0, 0, nullptr);
+  int drawn = StretchDIBits(hdc, dst_x, dst_y, dst_w, dst_h, 0, 0, img_w,
+                            img_h, bgr24.data(), &bmi, DIB_RGB_COLORS,
+                            SRCCOPY);
+  if (drawn <= 0 || drawn == GDI_ERROR) {
+    EndPage(hdc);
+    *out_err_msg = "StretchDIBits 向打印机输出页面失败";
+    return false;
+  }
+  if (EndPage(hdc) <= 0) {
+    *out_err_msg = "EndPage 失败";
+    return false;
+  }
+  return true;
 }
 
 bool SpoolPrintSession(PrintSession* session, std::string* out_err_msg) {
@@ -499,114 +629,10 @@ bool SpoolPrintSession(PrintSession* session, std::string* out_err_msg) {
 
   bool ok = true;
   for (size_t idx = 0; idx < emit_order.size(); ++idx) {
-    const auto& page = session->pages[emit_order[idx]];
-    if (devmode) {
-      short target_orient = page.width_pt > page.height_pt
-                                ? DMORIENT_LANDSCAPE
-                                : DMORIENT_PORTRAIT;
-      if (target_orient != current_orient) {
-        ApplyPrinterOrientation(hdc, devmode, h_printer, session->printer_name,
-                                target_orient);
-        current_orient = target_orient;
-      }
-    }
-
-    if (StartPage(hdc) <= 0) {
+    if (!SpoolSinglePageToHdc(hdc, devmode, h_printer, session->printer_name,
+                              &current_orient, session->pages[emit_order[idx]],
+                              out_err_msg)) {
       ok = false;
-      *out_err_msg = "StartPage 失败";
-      break;
-    }
-
-    std::ifstream ifs(page.raw_path, std::ios::binary);
-    int32_t img_w = 0;
-    int32_t img_h = 0;
-    ifs.read(reinterpret_cast<char*>(&img_w), sizeof(img_w));
-    ifs.read(reinterpret_cast<char*>(&img_h), sizeof(img_h));
-    if (!ifs || img_w <= 0 || img_h <= 0) {
-      EndPage(hdc);
-      ok = false;
-      *out_err_msg = "读取打印页面位图失败";
-      break;
-    }
-    const size_t pixel_bytes =
-        static_cast<size_t>(img_w) * static_cast<size_t>(img_h) * 4;
-    std::vector<uint8_t> pixels(pixel_bytes);
-    ifs.read(reinterpret_cast<char*>(pixels.data()),
-             static_cast<std::streamsize>(pixel_bytes));
-    if (!ifs) {
-      EndPage(hdc);
-      ok = false;
-      *out_err_msg = "打印页面位图数据不完整";
-      break;
-    }
-
-    // 转 bottom-up 24bpp BGR (DWORD 对齐)，兼容各类 PCL/PS/老旧 GDI 打印驱动
-    const size_t bgr_stride =
-        (static_cast<size_t>(img_w) * 3 + 3) & ~static_cast<size_t>(3);
-    std::vector<uint8_t> bgr24(bgr_stride * static_cast<size_t>(img_h), 0);
-    for (int y = 0; y < img_h; ++y) {
-      const size_t src_row = static_cast<size_t>(y) * img_w * 4;
-      const size_t dst_row =
-          static_cast<size_t>(img_h - 1 - y) * bgr_stride;
-      for (int x = 0; x < img_w; ++x) {
-        const size_t si = src_row + static_cast<size_t>(x) * 4;
-        const size_t di = dst_row + static_cast<size_t>(x) * 3;
-        const uint8_t a = pixels[si + 3];
-        if (a == 255) {
-          bgr24[di] = pixels[si];
-          bgr24[di + 1] = pixels[si + 1];
-          bgr24[di + 2] = pixels[si + 2];
-        } else {
-          // 合成到白纸底色
-          const uint32_t inv_a = 255 - a;
-          bgr24[di] = static_cast<uint8_t>(
-              (static_cast<uint32_t>(pixels[si]) * a + 255 * inv_a) / 255);
-          bgr24[di + 1] = static_cast<uint8_t>(
-              (static_cast<uint32_t>(pixels[si + 1]) * a + 255 * inv_a) / 255);
-          bgr24[di + 2] = static_cast<uint8_t>(
-              (static_cast<uint32_t>(pixels[si + 2]) * a + 255 * inv_a) / 255);
-        }
-      }
-    }
-
-    const int page_w = std::max(1, GetDeviceCaps(hdc, HORZRES));
-    const int page_h = std::max(1, GetDeviceCaps(hdc, VERTRES));
-    const int dpi_x = std::max(1, GetDeviceCaps(hdc, LOGPIXELSX));
-    const int dpi_y = std::max(1, GetDeviceCaps(hdc, LOGPIXELSY));
-    const double phys_w_in = static_cast<double>(page_w) / dpi_x;
-    const double phys_h_in = static_cast<double>(page_h) / dpi_y;
-    const double inch_scale =
-        std::min(phys_w_in / img_w, phys_h_in / img_h);
-    const int dst_w =
-        std::max(1, static_cast<int>(std::lround(img_w * inch_scale * dpi_x)));
-    const int dst_h =
-        std::max(1, static_cast<int>(std::lround(img_h * inch_scale * dpi_y)));
-    const int dst_x = (page_w - dst_w) / 2;
-    const int dst_y = (page_h - dst_h) / 2;
-
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = img_w;
-    bmi.bmiHeader.biHeight = img_h;  // Bottom-up 24bpp BGR
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 24;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    SetStretchBltMode(hdc, HALFTONE);
-    SetBrushOrgEx(hdc, 0, 0, nullptr);
-    int drawn = StretchDIBits(hdc, dst_x, dst_y, dst_w, dst_h, 0, 0, img_w,
-                              img_h, bgr24.data(), &bmi, DIB_RGB_COLORS,
-                              SRCCOPY);
-    if (drawn <= 0 || drawn == GDI_ERROR) {
-      EndPage(hdc);
-      ok = false;
-      *out_err_msg = "StretchDIBits 向打印机输出页面失败";
-      break;
-    }
-
-    if (EndPage(hdc) <= 0) {
-      ok = false;
-      *out_err_msg = "EndPage 失败";
       break;
     }
   }
@@ -651,7 +677,158 @@ std::wstring SanitizeFileName(const std::wstring& input) {
   return out;
 }
 
+bool EndsWithSupportedDocExt(const std::wstring& path) {
+  if (path.size() < 4) return false;
+  std::wstring tail = path.substr(path.size() - 4);
+  for (auto& ch : tail) {
+    ch = static_cast<wchar_t>(std::towlower(ch));
+  }
+  return tail == L".pdf" || tail == L".ofd";
+}
+
+bool IsAllowedExternalUrl(const std::wstring& url) {
+  if (url.empty()) return false;
+  std::wstring lower;
+  lower.reserve(std::min<size_t>(url.size(), 10));
+  for (size_t i = 0; i < url.size() && i < 10; ++i) {
+    lower.push_back(static_cast<wchar_t>(std::towlower(url[i])));
+  }
+  return lower.rfind(L"http://", 0) == 0 ||
+         lower.rfind(L"https://", 0) == 0 ||
+         lower.rfind(L"mailto:", 0) == 0;
+}
+
+BOOL CALLBACK EnumExistingInstanceProc(HWND hwnd, LPARAM lparam) {
+  if (GetPropW(hwnd, kInstanceWindowPropName) != nullptr && IsWindow(hwnd)) {
+    *reinterpret_cast<HWND*>(lparam) = hwnd;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+HWND FindExistingInstanceWindow() {
+  HWND found = nullptr;
+  EnumWindows(EnumExistingInstanceProc, reinterpret_cast<LPARAM>(&found));
+  return found;
+}
+
 }  // namespace
+
+bool TryForwardArgsToExistingInstance(const std::vector<std::string>& args) {
+  HWND target = nullptr;
+  for (int attempt = 0; attempt < 25; ++attempt) {
+    target = FindExistingInstanceWindow();
+    if (target != nullptr) break;
+    Sleep(40);
+  }
+  if (target == nullptr) {
+    return false;
+  }
+
+  DWORD target_pid = 0;
+  GetWindowThreadProcessId(target, &target_pid);
+  if (target_pid != 0) {
+    AllowSetForegroundWindow(target_pid);
+  }
+
+  std::string joined;
+  for (const auto& arg : args) {
+    if (arg.empty()) continue;
+    std::wstring wide = Utf8ToWide(arg);
+    wchar_t full_buf[4096] = {0};
+    DWORD len = GetFullPathNameW(wide.c_str(),
+                                 static_cast<DWORD>(std::size(full_buf)),
+                                 full_buf, nullptr);
+    std::wstring resolved = (len > 0 && len < std::size(full_buf))
+                                ? std::wstring(full_buf, len)
+                                : wide;
+    if (!EndsWithSupportedDocExt(resolved)) continue;
+    DWORD attrs = GetFileAttributesW(resolved.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+      continue;
+    }
+    if (!joined.empty()) joined.push_back('\n');
+    joined.append(WideToUtf8(resolved.c_str(),
+                             static_cast<UINT32>(resolved.size())));
+  }
+
+  COPYDATASTRUCT cds{};
+  cds.dwData = kCopyDataOpenFilesMagic;
+  cds.cbData = static_cast<DWORD>(joined.size());
+  cds.lpData = joined.empty() ? nullptr : const_cast<char*>(joined.data());
+  DWORD_PTR send_res = 0;
+  LRESULT lr = SendMessageTimeoutW(
+      target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+      SMTO_ABORTIFHUNG | SMTO_NORMAL, 3000, &send_res);
+  return lr != 0;
+}
+
+bool HandleIncomingCopyData(
+    HWND hwnd,
+    LPARAM lparam,
+    const std::shared_ptr<NativeDispatchGuard>& dispatch_guard) {
+  const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+  if (!cds || cds->dwData != kCopyDataOpenFilesMagic) {
+    return false;
+  }
+  if (IsIconic(hwnd)) {
+    ShowWindow(hwnd, SW_RESTORE);
+  }
+  SetForegroundWindow(hwnd);
+  SetActiveWindow(hwnd);
+
+  if (dispatch_guard && cds->lpData != nullptr && cds->cbData > 0) {
+    std::string payload(static_cast<const char*>(cds->lpData), cds->cbData);
+    std::vector<std::string> incoming;
+    size_t start = 0;
+    while (start <= payload.size()) {
+      size_t end = payload.find('\n', start);
+      if (end == std::string::npos) end = payload.size();
+      std::string item = payload.substr(start, end - start);
+      if (!item.empty()) {
+        incoming.push_back(std::move(item));
+      }
+      if (end == payload.size()) break;
+      start = end + 1;
+    }
+    if (!incoming.empty()) {
+      {
+        std::lock_guard<std::mutex> lock(dispatch_guard->mutex);
+        dispatch_guard->pending_external_files.insert(
+            dispatch_guard->pending_external_files.end(), incoming.begin(),
+            incoming.end());
+      }
+      PostMessage(hwnd, kWmFlushExternalFiles, 0, 0);
+    }
+  }
+  return true;
+}
+
+void FlushPendingExternalFiles(
+    const std::shared_ptr<NativeDispatchGuard>& dispatch_guard) {
+  if (!dispatch_guard) return;
+  flutter::MethodChannel<flutter::EncodableValue>* channel = nullptr;
+  std::vector<std::string> files;
+  {
+    std::lock_guard<std::mutex> lock(dispatch_guard->mutex);
+    if (!dispatch_guard->alive || dispatch_guard->channel == nullptr ||
+        dispatch_guard->pending_external_files.empty()) {
+      return;
+    }
+    channel = dispatch_guard->channel;
+    files.swap(dispatch_guard->pending_external_files);
+  }
+  flutter::EncodableList list;
+  list.reserve(files.size());
+  for (const auto& f : files) {
+    list.push_back(flutter::EncodableValue(f));
+  }
+  flutter::EncodableMap args;
+  args[flutter::EncodableValue("paths")] = flutter::EncodableValue(std::move(list));
+  channel->InvokeMethod(
+      "openExternalFiles",
+      std::make_unique<flutter::EncodableValue>(std::move(args)));
+}
 
 bool ShowUnsavedCloseFallbackDialog(
     HWND hwnd,
@@ -886,6 +1063,43 @@ void RegisterNativeBridge(
                                   (L"\"" + wpath + L"\"").c_str(), nullptr,
                                   SW_SHOWNORMAL);
           }
+          result->Success(flutter::EncodableValue(
+              reinterpret_cast<INT_PTR>(hinst) > 32));
+          return;
+        }
+
+        if (method == "consumePendingExternalFiles") {
+          std::vector<std::string> files;
+          if (dispatch_guard) {
+            std::lock_guard<std::mutex> lock(dispatch_guard->mutex);
+            files.swap(dispatch_guard->pending_external_files);
+          }
+          flutter::EncodableList list;
+          list.reserve(files.size());
+          for (const auto& f : files) {
+            list.push_back(flutter::EncodableValue(f));
+          }
+          result->Success(flutter::EncodableValue(std::move(list)));
+          return;
+        }
+
+        if (method == "openExternalUrl") {
+          std::string url;
+          if (args) {
+            auto it_u = args->find(flutter::EncodableValue("url"));
+            if (it_u != args->end()) {
+              if (const auto* s = std::get_if<std::string>(&it_u->second)) {
+                url = *s;
+              }
+            }
+          }
+          std::wstring wurl = Utf8ToWide(url);
+          if (!IsAllowedExternalUrl(wurl)) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          HINSTANCE hinst = ShellExecuteW(
+              hwnd, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
           result->Success(flutter::EncodableValue(
               reinterpret_cast<INT_PTR>(hinst) > 32));
           return;
@@ -1126,6 +1340,273 @@ void RegisterNativeBridge(
             }
             DispatchAsyncResult(hwnd, dispatch_guard, std::move(payload));
           }).detach();
+          return;
+        }
+
+        if (method == "printStartStream") {
+          std::string job_name = "PDF 打印";
+          int page_count = 1;
+          double first_w = 595.28;
+          double first_h = 841.89;
+          if (args) {
+            if (auto it = args->find(flutter::EncodableValue("jobName"));
+                it != args->end()) {
+              if (const auto* s = std::get_if<std::string>(&it->second)) {
+                job_name = *s;
+              }
+            }
+            if (auto it = args->find(flutter::EncodableValue("pageCount"));
+                it != args->end()) {
+              if (const auto* v = std::get_if<int32_t>(&it->second)) {
+                page_count = std::max(1, *v);
+              }
+            }
+            if (auto it = args->find(flutter::EncodableValue("firstWidthPt"));
+                it != args->end()) {
+              if (const auto* v = std::get_if<double>(&it->second)) {
+                first_w = *v;
+              }
+            }
+            if (auto it = args->find(flutter::EncodableValue("firstHeightPt"));
+                it != args->end()) {
+              if (const auto* v = std::get_if<double>(&it->second)) {
+                first_h = *v;
+              }
+            }
+          }
+
+          PRINTDLGW pd{};
+          pd.lStructSize = sizeof(pd);
+          pd.hwndOwner = hwnd;
+          pd.Flags = PD_RETURNDC | PD_USEDEVMODECOPIESANDCOLLATE |
+                     PD_NOSELECTION | PD_NOPAGENUMS;
+          pd.nCopies = 1;
+          pd.nMinPage = 1;
+          pd.nMaxPage =
+              static_cast<WORD>(std::min<int>(page_count, 0xFFFF));
+
+          BOOL dlg_ok = FALSE;
+          {
+            ScopedModalFlag modal(dispatch_guard);
+            dlg_ok = PrintDlgW(&pd);
+          }
+          if (!dlg_ok) {
+            DWORD err = CommDlgExtendedError();
+            flutter::EncodableMap resp;
+            resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(false);
+            resp[flutter::EncodableValue("canceled")] =
+                flutter::EncodableValue(err == 0);
+            if (err != 0) {
+              resp[flutter::EncodableValue("error")] =
+                  flutter::EncodableValue("无法打开系统打印对话框");
+            }
+            result->Success(flutter::EncodableValue(resp));
+            return;
+          }
+
+          if (!pd.hDC) {
+            if (pd.hDevMode) GlobalFree(pd.hDevMode);
+            if (pd.hDevNames) GlobalFree(pd.hDevNames);
+            flutter::EncodableMap resp;
+            resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(false);
+            resp[flutter::EncodableValue("canceled")] =
+                flutter::EncodableValue(false);
+            resp[flutter::EncodableValue("error")] =
+                flutter::EncodableValue("无法获取打印机设备上下文");
+            result->Success(flutter::EncodableValue(resp));
+            return;
+          }
+
+          auto session = std::make_shared<PrintSession>();
+          session->job_name = Utf8ToWide(job_name);
+          session->hdc = pd.hDC;
+          session->h_devmode = pd.hDevMode;
+          session->h_devnames = pd.hDevNames;
+          session->copies = std::max<WORD>(1, pd.nCopies);
+          session->collate = (pd.Flags & PD_COLLATE) != 0;
+          if (pd.hDevNames) {
+            const auto* dn =
+                static_cast<const DEVNAMES*>(GlobalLock(pd.hDevNames));
+            if (dn) {
+              const wchar_t* base = reinterpret_cast<const wchar_t*>(dn);
+              session->printer_name = base + dn->wDeviceOffset;
+              GlobalUnlock(pd.hDevNames);
+            }
+          }
+          if (session->h_devmode) {
+            session->locked_devmode =
+                static_cast<DEVMODEW*>(GlobalLock(session->h_devmode));
+            if (session->locked_devmode) {
+              session->current_orient = session->locked_devmode->dmOrientation;
+            }
+          }
+          if (!session->printer_name.empty()) {
+            OpenPrinterW(
+                const_cast<wchar_t*>(session->printer_name.c_str()),
+                &session->h_printer, nullptr);
+          }
+          if (session->locked_devmode) {
+            short first_orient = first_w > first_h ? DMORIENT_LANDSCAPE
+                                                   : DMORIENT_PORTRAIT;
+            if (first_orient != session->current_orient ||
+                (session->locked_devmode->dmFields & DM_ORIENTATION) == 0) {
+              ApplyPrinterOrientation(session->hdc, session->locked_devmode,
+                                      session->h_printer, session->printer_name,
+                                      first_orient);
+              session->current_orient = first_orient;
+            }
+          }
+
+          DOCINFOW doc_info{};
+          doc_info.cbSize = sizeof(doc_info);
+          doc_info.lpszDocName = session->job_name.empty()
+                                     ? L"PDF 打印"
+                                     : session->job_name.c_str();
+          if (StartDocW(session->hdc, &doc_info) <= 0) {
+            FreePrintSessionHandles(session.get());
+            flutter::EncodableMap resp;
+            resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(false);
+            resp[flutter::EncodableValue("canceled")] =
+                flutter::EncodableValue(false);
+            resp[flutter::EncodableValue("error")] =
+                flutter::EncodableValue("StartDocW 启动打印作业失败");
+            result->Success(flutter::EncodableValue(resp));
+            return;
+          }
+
+          std::string job_id;
+          {
+            std::lock_guard<std::mutex> lock(g_print_mutex);
+            job_id = "stream-" + std::to_string(g_next_job_seq++);
+            g_stream_sessions.emplace(job_id, session);
+          }
+
+          flutter::EncodableMap resp;
+          resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(true);
+          resp[flutter::EncodableValue("canceled")] =
+              flutter::EncodableValue(false);
+          resp[flutter::EncodableValue("jobId")] =
+              flutter::EncodableValue(job_id);
+          resp[flutter::EncodableValue("copies")] =
+              flutter::EncodableValue(static_cast<int32_t>(session->copies));
+          resp[flutter::EncodableValue("collate")] =
+              flutter::EncodableValue(session->collate);
+          result->Success(flutter::EncodableValue(resp));
+          return;
+        }
+
+        if (method == "printSpoolStreamPage") {
+          if (!args) {
+            result->Error("INVALID_ARGS", "参数无效");
+            return;
+          }
+          auto it_job = args->find(flutter::EncodableValue("jobId"));
+          auto it_path = args->find(flutter::EncodableValue("rawPath"));
+          auto it_w = args->find(flutter::EncodableValue("widthPt"));
+          auto it_h = args->find(flutter::EncodableValue("heightPt"));
+          const auto* job_id = it_job != args->end()
+                                   ? std::get_if<std::string>(&it_job->second)
+                                   : nullptr;
+          const auto* raw_path = it_path != args->end()
+                                     ? std::get_if<std::string>(&it_path->second)
+                                     : nullptr;
+          const auto* w_pt = it_w != args->end()
+                                 ? std::get_if<double>(&it_w->second)
+                                 : nullptr;
+          const auto* h_pt = it_h != args->end()
+                                 ? std::get_if<double>(&it_h->second)
+                                 : nullptr;
+          if (!job_id || !raw_path) {
+            result->Error("INVALID_ARGS", "打印页面参数无效");
+            return;
+          }
+
+          std::shared_ptr<PrintSession> session;
+          {
+            std::lock_guard<std::mutex> lock(g_print_mutex);
+            auto it = g_stream_sessions.find(*job_id);
+            if (it != g_stream_sessions.end()) session = it->second;
+          }
+          if (!session) {
+            result->Error("JOB_MISSING", "流式打印任务已关闭");
+            return;
+          }
+
+          PrintPageFile pf;
+          pf.raw_path = Utf8ToWide(*raw_path);
+          if (w_pt) pf.width_pt = *w_pt;
+          if (h_pt) pf.height_pt = *h_pt;
+
+          auto* raw_res = result.release();
+          std::thread([hwnd, dispatch_guard, session, pf, raw_res]() mutable {
+            std::string err_msg;
+            bool ok = false;
+            {
+              std::lock_guard<std::mutex> page_lock(session->page_mutex);
+              if (!session->doc_ended.load() && session->hdc) {
+                ok = SpoolSinglePageToHdc(
+                    session->hdc, session->locked_devmode, session->h_printer,
+                    session->printer_name, &session->current_orient, pf,
+                    &err_msg);
+              } else {
+                err_msg = "打印任务已被取消";
+              }
+            }
+            if (!pf.raw_path.empty()) {
+              DeleteFileW(pf.raw_path.c_str());
+            }
+            auto payload = std::make_unique<NativeAsyncPayload>();
+            payload->result.reset(raw_res);
+            payload->ok = true;
+            payload->response[flutter::EncodableValue("ok")] =
+                flutter::EncodableValue(ok);
+            if (!err_msg.empty()) {
+              payload->response[flutter::EncodableValue("error")] =
+                  flutter::EncodableValue(err_msg);
+            }
+            DispatchAsyncResult(hwnd, dispatch_guard, std::move(payload));
+          }).detach();
+          return;
+        }
+
+        if (method == "printEndStream") {
+          std::string job_id;
+          bool abort_job = false;
+          if (args) {
+            if (auto it = args->find(flutter::EncodableValue("jobId"));
+                it != args->end()) {
+              if (const auto* s = std::get_if<std::string>(&it->second)) {
+                job_id = *s;
+              }
+            }
+            if (auto it = args->find(flutter::EncodableValue("abort"));
+                it != args->end()) {
+              if (const auto* b = std::get_if<bool>(&it->second)) {
+                abort_job = *b;
+              }
+            }
+          }
+          std::shared_ptr<PrintSession> session;
+          {
+            std::lock_guard<std::mutex> lock(g_print_mutex);
+            auto it = g_stream_sessions.find(job_id);
+            if (it != g_stream_sessions.end()) {
+              session = std::move(it->second);
+              g_stream_sessions.erase(it);
+            }
+          }
+          if (session) {
+            std::lock_guard<std::mutex> page_lock(session->page_mutex);
+            if (!session->doc_ended.exchange(true) && session->hdc) {
+              if (abort_job) {
+                AbortDoc(session->hdc);
+              } else {
+                EndDoc(session->hdc);
+              }
+            }
+            FreePrintSessionHandles(session.get());
+          }
+          result->Success(flutter::EncodableValue(true));
           return;
         }
 

@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
+import 'package:pdfrx/pdfrx.dart';
 
 import '../../models/document_models.dart';
 import '../../services/image_to_pdf_service.dart';
@@ -567,6 +568,8 @@ class _SplitEntry {
   _SplitEntry({
     required this.path,
     required this.pageCount,
+    this.password,
+    this.outlines = const [],
     this.isCurrent = false,
     this.tempPath,
   })  : rangeCtrl = TextEditingController(text: '1-$pageCount'),
@@ -574,10 +577,13 @@ class _SplitEntry {
 
   final String path;
   final int pageCount;
+  final String? password;
+  final List<PdfOutlineNode> outlines;
   final bool isCurrent;
   final String? tempPath;
   bool included = true;
-  bool byMaxPages = true;
+  String splitMode = 'maxPages'; // maxPages | segments | bookmark
+  int bookmarkDepth = 1;
   final TextEditingController rangeCtrl;
   final TextEditingController maxPagesCtrl;
 
@@ -585,6 +591,59 @@ class _SplitEntry {
     rangeCtrl.dispose();
     maxPagesCtrl.dispose();
   }
+}
+
+({List<List<int>> chunks, List<String?> labels}) _buildBookmarkChunks({
+  required List<PdfOutlineNode> outlines,
+  required Set<int> allowedPagesZeroBased,
+  required int totalPages,
+  required int maxDepth,
+}) {
+  final markers = <({int startZero, String title})>[];
+  void visit(List<PdfOutlineNode> nodes, int depth) {
+    if (depth > maxDepth) return;
+    for (final n in nodes) {
+      final pn = n.dest?.pageNumber;
+      if (pn != null && pn >= 1 && pn <= totalPages) {
+        markers.add((startZero: pn - 1, title: n.title));
+      }
+      if (depth < maxDepth && n.children.isNotEmpty) {
+        visit(n.children, depth + 1);
+      }
+    }
+  }
+
+  visit(outlines, 1);
+  if (markers.isEmpty) {
+    final sorted = allowedPagesZeroBased.toList()..sort();
+    return (
+      chunks: sorted.isEmpty ? const [] : [sorted],
+      labels: [null],
+    );
+  }
+  markers.sort((a, b) => a.startZero.compareTo(b.startZero));
+  final deduped = <({int startZero, String title})>[];
+  for (final m in markers) {
+    if (deduped.isEmpty || deduped.last.startZero != m.startZero) {
+      deduped.add(m);
+    }
+  }
+  final chunks = <List<int>>[];
+  final labels = <String?>[];
+  for (var i = 0; i < deduped.length; i++) {
+    final start = deduped[i].startZero;
+    final end =
+        i + 1 < deduped.length ? (deduped[i + 1].startZero - 1) : (totalPages - 1);
+    final chunk = <int>[
+      for (var pIdx = start; pIdx <= end; pIdx++)
+        if (allowedPagesZeroBased.contains(pIdx)) pIdx,
+    ];
+    if (chunk.isNotEmpty) {
+      chunks.add(chunk);
+      labels.add(deduped[i].title);
+    }
+  }
+  return (chunks: chunks, labels: labels);
 }
 
 Future<void> showSplitDialog(
@@ -596,9 +655,12 @@ Future<void> showSplitDialog(
     _SplitEntry(
       path: controller.filePath!,
       pageCount: controller.pageCount,
+      password: controller.password,
+      outlines: controller.outlineNodes,
       isCurrent: true,
     ),
   ];
+  final fileNameTplCtrl = TextEditingController(text: '{name}-{index}');
   final createdSplitTemps = <String>{};
   Future<void> deleteSplitTemp(String? path) async {
     if (path == null) return;
@@ -637,7 +699,22 @@ Future<void> showSplitDialog(
               break;
             }
             List<List<int>> chunks;
-            if (e.byMaxPages) {
+            List<String?>? labels;
+            if (e.splitMode == 'bookmark') {
+              final built = _buildBookmarkChunks(
+                outlines: e.outlines,
+                allowedPagesZeroBased: parsed.toSet(),
+                totalPages: e.pageCount,
+                maxDepth: e.bookmarkDepth,
+              );
+              if (built.chunks.isEmpty) {
+                valid = false;
+                tasks.clear();
+                break;
+              }
+              chunks = built.chunks;
+              labels = built.labels;
+            } else if (e.splitMode == 'maxPages') {
               final per = int.tryParse(e.maxPagesCtrl.text.trim()) ?? 0;
               if (per <= 0) {
                 valid = false;
@@ -657,7 +734,9 @@ Future<void> showSplitDialog(
                   ? controller.activeRenderPath!
                   : (e.tempPath ?? e.path),
               chunks: chunks,
-              password: e.isCurrent ? controller.password : null,
+              chunkLabels: labels,
+              fileNameTemplate: fileNameTplCtrl.text.trim(),
+              password: e.isCurrent ? controller.password : e.password,
               annotations: e.isCurrent ? controller.annotations : null,
               isCurrentDoc: e.isCurrent,
               outputStem: e.isCurrent
@@ -709,6 +788,7 @@ Future<void> showSplitDialog(
                                     if (f.path == null) continue;
                                     var inspectPath = f.path!;
                                     String? bridgeTemp;
+                                    List<PdfOutlineNode> extOutlines = const [];
                                     if (p.extension(f.path!).toLowerCase() ==
                                         '.ofd') {
                                       try {
@@ -717,6 +797,19 @@ Future<void> showSplitDialog(
                                         inspectPath = bridged.pdfPath;
                                         bridgeTemp = inspectPath;
                                         createdSplitTemps.add(bridgeTemp);
+                                        extOutlines = bridged.outlines
+                                            .map((o) => PdfOutlineNode(
+                                                  title: o.title,
+                                                  dest: o.pageIndex != null
+                                                      ? PdfDest(
+                                                          o.pageIndex! + 1,
+                                                          PdfDestCommand.fit,
+                                                          null,
+                                                        )
+                                                      : null,
+                                                  children: const [],
+                                                ))
+                                            .toList();
                                       } catch (e) {
                                         controller.showToast(
                                           '无法读取 ${p.basename(f.path!)}：$e',
@@ -725,20 +818,58 @@ Future<void> showSplitDialog(
                                         continue;
                                       }
                                     }
-                                    final info =
-                                        await PdfEngineService.inspectDocument(
-                                            inspectPath);
-                                    if (!info.ok) {
-                                      await deleteSplitTemp(bridgeTemp);
-                                      controller.showToast(
-                                        '无法读取 ${p.basename(f.path!)}：${info.error ?? ""}',
-                                        isError: true,
+                                    String? extPw;
+                                    var wrongPw = false;
+                                    PdfInspectResult? info;
+                                    while (true) {
+                                      final cur = await PdfEngineService
+                                          .inspectDocument(
+                                        inspectPath,
+                                        password: extPw,
                                       );
+                                      if (cur.passwordRequired) {
+                                        if (!context.mounted) break;
+                                        extPw = await showPasswordPromptDialog(
+                                          context,
+                                          wrongPassword: wrongPw,
+                                        );
+                                        if (extPw == null) break;
+                                        wrongPw = true;
+                                        continue;
+                                      }
+                                      info = cur;
+                                      break;
+                                    }
+                                    if (info == null || !info.ok) {
+                                      await deleteSplitTemp(bridgeTemp);
+                                      if (info != null) {
+                                        controller.showToast(
+                                          '无法读取 ${p.basename(f.path!)}：${info.error ?? ""}',
+                                          isError: true,
+                                        );
+                                      }
                                       continue;
+                                    }
+                                    if (extOutlines.isEmpty) {
+                                      try {
+                                        final doc = await PdfDocument.openFile(
+                                          inspectPath,
+                                          passwordProvider: extPw == null
+                                              ? null
+                                              : () => extPw!,
+                                        );
+                                        try {
+                                          extOutlines = await doc.loadOutline();
+                                        } finally {
+                                          await doc.dispose();
+                                        }
+                                      } catch (_) {}
                                     }
                                     entries.add(_SplitEntry(
                                       path: f.path!,
                                       pageCount: info.pageCount,
+                                      password: extPw,
+                                      outlines: extOutlines,
                                       tempPath: bridgeTemp,
                                     ));
                                   }
@@ -836,26 +967,31 @@ Future<void> showSplitDialog(
                                               ),
                                             ),
                                             const SizedBox(width: 6),
-                                            DesktopSelect<bool>(
+                                            DesktopSelect<String>(
                                               minHeight: 34,
                                               baseColor: c.surfaceBg,
                                               padding:
                                                   const EdgeInsets.symmetric(
                                                       horizontal: 8,
                                                       vertical: 2),
-                                              value: e.byMaxPages,
-                                              items: const [
-                                                DropdownMenuItem(
-                                                  value: true,
+                                              value: e.splitMode,
+                                              items: [
+                                                const DropdownMenuItem(
+                                                  value: 'maxPages',
                                                   child: Text('按页数'),
                                                 ),
-                                                DropdownMenuItem(
-                                                  value: false,
+                                                const DropdownMenuItem(
+                                                  value: 'segments',
                                                   child: Text('按连续段'),
                                                 ),
+                                                if (e.outlines.isNotEmpty)
+                                                  const DropdownMenuItem(
+                                                    value: 'bookmark',
+                                                    child: Text('按书签'),
+                                                  ),
                                               ],
                                               onChanged: (v) => setState(() =>
-                                                  e.byMaxPages = v ?? true),
+                                                  e.splitMode = v ?? 'maxPages'),
                                             ),
                                             const SizedBox(width: 6),
                                             SizedBox(
@@ -872,7 +1008,7 @@ Future<void> showSplitDialog(
                                                     setState(() {}),
                                               ),
                                             ),
-                                            if (e.byMaxPages) ...[
+                                            if (e.splitMode == 'maxPages') ...[
                                               const SizedBox(width: 6),
                                               SizedBox(
                                                 width: 84,
@@ -885,6 +1021,30 @@ Future<void> showSplitDialog(
                                                   onChanged: (_) =>
                                                       setState(() {}),
                                                 ),
+                                              ),
+                                            ] else if (e.splitMode == 'bookmark') ...[
+                                              const SizedBox(width: 6),
+                                              DesktopSelect<int>(
+                                                minHeight: 34,
+                                                baseColor: c.surfaceBg,
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 2),
+                                                value: e.bookmarkDepth,
+                                                items: const [
+                                                  DropdownMenuItem(
+                                                      value: 1,
+                                                      child: Text('1级书签')),
+                                                  DropdownMenuItem(
+                                                      value: 2,
+                                                      child: Text('2级书签')),
+                                                  DropdownMenuItem(
+                                                      value: 3,
+                                                      child: Text('3级书签')),
+                                                ],
+                                                onChanged: (v) => setState(() =>
+                                                    e.bookmarkDepth = v ?? 1),
                                               ),
                                             ],
                                             const SizedBox(width: 6),
@@ -949,6 +1109,29 @@ Future<void> showSplitDialog(
                                 ),
                               ],
                             ),
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: fileNameTplCtrl,
+                                  style: const TextStyle(fontSize: AppTypography.caption),
+                                  decoration: AppTheme.compactInputDecoration(c)
+                                      .copyWith(
+                                    labelText:
+                                        '命名模板（可用 {name}, {index}, {bookmark}）',
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              TextButton(
+                                onPressed: () => setState(() =>
+                                    fileNameTplCtrl.text =
+                                        '{name}_p{index}_{bookmark}'),
+                                child: const Text('按书签命名'),
+                              ),
+                            ],
                           ),
                           const SizedBox(height: 8),
                           Row(
@@ -1049,6 +1232,7 @@ Future<void> showSplitDialog(
       ),
     );
   } finally {
+    fileNameTplCtrl.dispose();
     for (final e in entries) {
       e.dispose();
       await deleteSplitTemp(e.tempPath);

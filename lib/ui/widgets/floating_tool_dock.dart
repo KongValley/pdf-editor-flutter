@@ -8,6 +8,7 @@ import '../../state/editor_controller.dart';
 import '../theme/app_theme.dart';
 import 'desktop_controls.dart';
 import 'hover_feedback.dart';
+import 'vertical_tool_rail.dart' show iconForEditorTool;
 
 class FloatingToolDock extends StatefulWidget {
   const FloatingToolDock({
@@ -22,20 +23,6 @@ class FloatingToolDock extends StatefulWidget {
 }
 
 class _FloatingToolDockState extends State<FloatingToolDock> {
-  static const _toolIcons = <EditorTool, IconData>{
-    EditorTool.select: Icons.near_me_outlined,
-    EditorTool.highlight: Icons.highlight_rounded,
-    EditorTool.rect: Icons.crop_square_rounded,
-    EditorTool.ellipse: Icons.panorama_fish_eye_rounded,
-    EditorTool.ink: Icons.gesture_rounded,
-    EditorTool.arrow: Icons.north_east_rounded,
-    EditorTool.measure: Icons.straighten_rounded,
-    EditorTool.text: Icons.title_rounded,
-    EditorTool.note: Icons.sticky_note_2_outlined,
-    EditorTool.stamp: Icons.approval_outlined,
-    EditorTool.image: Icons.add_photo_alternate_outlined,
-  };
-
   static const List<EditorTool> _coreTools = [
     EditorTool.select,
     EditorTool.highlight,
@@ -361,7 +348,7 @@ class _FloatingToolDockState extends State<FloatingToolDock> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Icon(
-                  _toolIcons[controller.tool]!,
+                  iconForEditorTool(controller.tool),
                   size: 16,
                   color: c.accent,
                 ),
@@ -425,9 +412,10 @@ class _FloatingToolDockState extends State<FloatingToolDock> {
     required bool hasSelection,
     required double maxDockWidth,
   }) {
-    // 单行优先策略：绝不折成 2~3 行遮挡画布顶部
-    final showAllTools = maxDockWidth >= 820;
+    // 单行优先策略：按工具数量自适应切换精简+更多菜单，避免窄画布溢出
     final showLabels = maxDockWidth >= 560;
+    final neededAllWidth = EditorTool.values.length * (showLabels ? 74 : 42) + 40;
+    final showAllTools = maxDockWidth >= neededAllWidth && maxDockWidth >= 820;
 
     final List<EditorTool> visibleTools;
     final List<EditorTool> overflowTools;
@@ -451,7 +439,7 @@ class _FloatingToolDockState extends State<FloatingToolDock> {
           for (var i = 0; i < visibleTools.length; i++) ...[
             if (i > 0) const SizedBox(width: 3),
             _DockToolButton(
-              icon: _toolIcons[visibleTools[i]]!,
+              icon: iconForEditorTool(visibleTools[i]),
               label: showLabels ? visibleTools[i].label : null,
               tooltip: visibleTools[i].tooltip,
               active: controller.tool == visibleTools[i],
@@ -488,7 +476,7 @@ class _FloatingToolDockState extends State<FloatingToolDock> {
                       value: t,
                       height: 36,
                       child: DesktopMenuItemRow(
-                        icon: _toolIcons[t],
+                        icon: iconForEditorTool(t),
                         label: t.label,
                         shortcut: t.shortcutKey,
                         selected: controller.tool == t,
@@ -519,7 +507,7 @@ class _FloatingToolDockState extends State<FloatingToolDock> {
                       children: [
                         Icon(
                           overflowActive
-                              ? _toolIcons[controller.tool]!
+                              ? iconForEditorTool(controller.tool)
                               : Icons.more_horiz_rounded,
                           size: 16,
                           color: fg,

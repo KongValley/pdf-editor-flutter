@@ -24,6 +24,9 @@ class ModernTopBar extends StatelessWidget {
     this.onToggleThumbnails,
     this.onToggleRightPanel,
     this.onOpenCommandPalette,
+    this.onSecurityDecrypt,
+    this.onCompressPdf,
+    this.onApplyRedactions,
   });
 
   static const height = 40.0;
@@ -43,6 +46,9 @@ class ModernTopBar extends StatelessWidget {
   final VoidCallback? onToggleThumbnails;
   final VoidCallback? onToggleRightPanel;
   final VoidCallback? onOpenCommandPalette;
+  final VoidCallback? onSecurityDecrypt;
+  final VoidCallback? onCompressPdf;
+  final VoidCallback? onApplyRedactions;
 
   @override
   Widget build(BuildContext context) {
@@ -160,6 +166,15 @@ class ModernTopBar extends StatelessWidget {
                     case 'save_as':
                       onSaveAs();
                       break;
+                    case 'security_decrypt':
+                      onSecurityDecrypt?.call();
+                      break;
+                    case 'compress_pdf':
+                      onCompressPdf?.call();
+                      break;
+                    case 'apply_redactions':
+                      onApplyRedactions?.call();
+                      break;
                     case 'export_cur_png':
                       onExportCurrentPng();
                       break;
@@ -212,6 +227,39 @@ class ModernTopBar extends StatelessWidget {
                       shortcut: 'Ctrl+Shift+S',
                     ),
                   ),
+                  PopupMenuItem(
+                    value: 'security_decrypt',
+                    enabled: hasDoc && !busy && onSecurityDecrypt != null,
+                    height: 36,
+                    child: const DesktopMenuItemRow(
+                      icon: Icons.security_rounded,
+                      label: '安全权限 / 解密副本…',
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'compress_pdf',
+                    enabled: hasDoc &&
+                        !controller.encrypted &&
+                        !busy &&
+                        onCompressPdf != null,
+                    height: 36,
+                    child: const DesktopMenuItemRow(
+                      icon: Icons.compress_rounded,
+                      label: '压缩 PDF 体积…',
+                    ),
+                  ),
+                  if (controller.hasPendingRedactions &&
+                      onApplyRedactions != null)
+                    PopupMenuItem(
+                      value: 'apply_redactions',
+                      enabled: !controller.encrypted && !busy,
+                      height: 36,
+                      child: DesktopMenuItemRow(
+                        icon: Icons.block_rounded,
+                        label: '应用永久涂黑 (${controller.pendingRedactionCount})',
+                        danger: true,
+                      ),
+                    ),
                   if (density == TopBarDensity.ultraCompact) ...[
                     PopupMenuItem(
                       value: 'export_cur_png',

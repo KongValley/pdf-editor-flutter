@@ -31,6 +31,7 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   RegisterNativeBridge(flutter_controller_->engine()->messenger(), GetHandle(),
                        dispatch_guard_, dirty_flag_);
+  SetPropW(GetHandle(), kInstanceWindowPropName, reinterpret_cast<HANDLE>(1));
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -52,6 +53,7 @@ void FlutterWindow::OnDestroy() {
   MSG msg;
   HWND hwnd = GetHandle();
   if (hwnd != nullptr) {
+    RemovePropW(hwnd, kInstanceWindowPropName);
     while (PeekMessageW(&msg, hwnd, kWmNativeAsyncComplete,
                         kWmNativeAsyncComplete, PM_REMOVE)) {
       std::unique_ptr<NativeAsyncPayload> payload(
@@ -73,6 +75,10 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == WM_COPYDATA &&
+      HandleIncomingCopyData(hwnd, lparam, dispatch_guard_)) {
+    return TRUE;
+  }
   if (message == WM_CLOSE && dispatch_guard_ &&
       dispatch_guard_->modal_open.load()) {
     return 0;
@@ -137,6 +143,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       }
       return 0;
     }
+    case kWmFlushExternalFiles:
+      FlushPendingExternalFiles(dispatch_guard_);
+      return 0;
   }
 
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);

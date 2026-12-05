@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../models/app_settings.dart';
 import '../models/document_models.dart';
 
 enum AppLogLevel {
@@ -25,6 +27,12 @@ class AppDataService {
   static const int _maxRecent = 10;
   static const int _maxLogBytes = 1024 * 1024;
   static const int _maxLogFiles = 3;
+
+  @visibleForTesting
+  static void resetCacheForTesting() {
+    _appDir = null;
+    _logDir = null;
+  }
 
   static Future<Directory> ensureAppDir() async {
     if (_appDir != null) return _appDir!;
@@ -140,7 +148,69 @@ class AppDataService {
   }
 
   static Future<void> _recentChain = Future.value();
+  static Future<void> _settingsChain = Future.value();
+  static Future<void> _sessionChain = Future.value();
   static int _tmpCounter = 0;
+
+  static Future<AppSettings> loadSettings() async {
+    try {
+      final dir = await ensureAppDir();
+      final file = File(p.join(dir.path, 'settings.json'));
+      if (!file.existsSync()) return const AppSettings();
+      final raw = jsonDecode(await file.readAsString());
+      if (raw is! Map) return const AppSettings();
+      return AppSettings.fromJson(Map<String, dynamic>.from(raw));
+    } catch (_) {
+      return const AppSettings();
+    }
+  }
+
+  static Future<void> saveSettings(AppSettings settings) {
+    final op = _settingsChain.then((_) => _saveSettingsImpl(settings));
+    _settingsChain = op.catchError((_) {});
+    return op;
+  }
+
+  static Future<void> _saveSettingsImpl(AppSettings settings) async {
+    try {
+      final dir = await ensureAppDir();
+      final file = File(p.join(dir.path, 'settings.json'));
+      await atomicWriteString(
+        file.path,
+        const JsonEncoder.withIndent('  ').convert(settings.toJson()),
+      );
+    } catch (_) {}
+  }
+
+  static Future<AppSessionState> loadSession() async {
+    try {
+      final dir = await ensureAppDir();
+      final file = File(p.join(dir.path, 'session.json'));
+      if (!file.existsSync()) return const AppSessionState();
+      final raw = jsonDecode(await file.readAsString());
+      if (raw is! Map) return const AppSessionState();
+      return AppSessionState.fromJson(Map<String, dynamic>.from(raw));
+    } catch (_) {
+      return const AppSessionState();
+    }
+  }
+
+  static Future<void> saveSession(AppSessionState session) {
+    final op = _sessionChain.then((_) => _saveSessionImpl(session));
+    _sessionChain = op.catchError((_) {});
+    return op;
+  }
+
+  static Future<void> _saveSessionImpl(AppSessionState session) async {
+    try {
+      final dir = await ensureAppDir();
+      final file = File(p.join(dir.path, 'session.json'));
+      await atomicWriteString(
+        file.path,
+        const JsonEncoder.withIndent('  ').convert(session.toJson()),
+      );
+    } catch (_) {}
+  }
 
   static Future<void> recordRecent(String filePath, int page) {
     if (filePath.trim().isEmpty) return Future.value();

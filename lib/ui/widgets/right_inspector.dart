@@ -2,9 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 import '../../models/annotation_model.dart';
+import '../../services/native_bridge.dart';
 import '../../services/system_fonts_service.dart';
 import '../../state/editor_controller.dart';
 import '../../utils/page_range.dart';
+import '../dialogs/signature_stamp_dialogs.dart';
 import '../layout/workspace_breakpoints.dart';
 import '../theme/app_theme.dart';
 import 'desktop_controls.dart';
@@ -429,6 +431,95 @@ class _PropertiesTabState extends State<_PropertiesTab> {
     final ann = ctrl.singleSelectedAnnotation;
 
     if (ann == null) {
+      if (ctrl.selectedIds.length >= 2) {
+        return ListView(
+          padding: const EdgeInsets.all(12),
+          children: [
+            Text(
+              '多选操作（${ctrl.selectedIds.length} 项）',
+              style: const TextStyle(
+                fontSize: AppTypography.title,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              '对齐（需至少 2 项未锁定批注）',
+              style: TextStyle(fontSize: AppTypography.caption, color: c.mutedText),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => ctrl.alignSelectedAnnotations('left'),
+                  icon: const Icon(Icons.align_horizontal_left_rounded, size: 15),
+                  label: const Text('左对齐'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => ctrl.alignSelectedAnnotations('centerH'),
+                  icon: const Icon(Icons.align_horizontal_center_rounded, size: 15),
+                  label: const Text('水平居中'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => ctrl.alignSelectedAnnotations('right'),
+                  icon: const Icon(Icons.align_horizontal_right_rounded, size: 15),
+                  label: const Text('右对齐'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => ctrl.alignSelectedAnnotations('top'),
+                  icon: const Icon(Icons.align_vertical_top_rounded, size: 15),
+                  label: const Text('顶对齐'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => ctrl.alignSelectedAnnotations('centerV'),
+                  icon: const Icon(Icons.align_vertical_center_rounded, size: 15),
+                  label: const Text('垂直居中'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => ctrl.alignSelectedAnnotations('bottom'),
+                  icon: const Icon(Icons.align_vertical_bottom_rounded, size: 15),
+                  label: const Text('底对齐'),
+                ),
+                if (ctrl.selectedIds.length >= 3) ...[
+                  OutlinedButton.icon(
+                    onPressed: () => ctrl.alignSelectedAnnotations('distributeH'),
+                    icon: const Icon(Icons.horizontal_distribute_rounded, size: 15),
+                    label: const Text('水平等距'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => ctrl.alignSelectedAnnotations('distributeV'),
+                    icon: const Icon(Icons.vertical_distribute_rounded, size: 15),
+                    label: const Text('垂直等距'),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: ctrl.duplicateSelectedAnnotations,
+                    icon: const Icon(Icons.control_point_duplicate_rounded, size: 15),
+                    label: const Text('再制'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: ctrl.deleteSelectedAnnotations,
+                    style: AppTheme.dangerOutlinedButtonStyle(c),
+                    icon: const Icon(Icons.delete_outline_rounded, size: 15),
+                    label: const Text('删除全部'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      }
       return _buildDocumentOverview(context, ctrl);
     }
 
@@ -436,7 +527,11 @@ class _PropertiesTabState extends State<_PropertiesTab> {
         ann.kind == AnnotationKind.ellipse ||
         ann.kind == AnnotationKind.ink ||
         ann.kind == AnnotationKind.arrow ||
-        ann.kind == AnnotationKind.measure;
+        ann.kind == AnnotationKind.measure ||
+        ann.kind == AnnotationKind.underline ||
+        ann.kind == AnnotationKind.strikeout ||
+        ann.kind == AnnotationKind.squiggly ||
+        ann.kind == AnnotationKind.signature;
     final showFontSize = ann.kind == AnnotationKind.text ||
         ann.kind == AnnotationKind.stamp;
     final showTextContent =
@@ -696,7 +791,212 @@ class _PropertiesTabState extends State<_PropertiesTab> {
               );
             },
           ),
+          const SizedBox(height: 10),
+        ],
+
+        if (ann.kind == AnnotationKind.text) ...[
+          Text(
+            '排版与文本框样式',
+            style: TextStyle(fontSize: AppTypography.caption, color: c.mutedText),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              FilterChip(
+                label: const Text('加粗'),
+                selected: ann.bold,
+                onSelected: (v) => ctrl.patchAnnotation(
+                  ann.id,
+                  (cur) => cur.copyWith(bold: v),
+                ),
+              ),
+              FilterChip(
+                label: const Text('斜体'),
+                selected: ann.italic,
+                onSelected: (v) => ctrl.patchAnnotation(
+                  ann.id,
+                  (cur) => cur.copyWith(italic: v),
+                ),
+              ),
+              for (final a in const [
+                ('left', '左对齐'),
+                ('center', '居中'),
+                ('right', '右对齐'),
+              ])
+                ChoiceChip(
+                  label: Text(a.$2),
+                  selected: ann.textAlign == a.$1,
+                  onSelected: (_) => ctrl.patchAnnotation(
+                    ann.id,
+                    (cur) => cur.copyWith(textAlign: a.$1),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                '填充:',
+                style: TextStyle(fontSize: AppTypography.caption, color: c.mutedText),
+              ),
+              ChoiceChip(
+                label: const Text('透明'),
+                selected: ann.fillColor == null,
+                onSelected: (_) => ctrl.patchAnnotation(
+                  ann.id,
+                  (cur) => cur.copyWith(clearFillColor: true),
+                ),
+              ),
+              for (final fHex in const ['#ffffff', '#fff9db', '#e7f5ff'])
+                ChoiceChip(
+                  label: Container(
+                    width: 12,
+                    height: 12,
+                    decoration: BoxDecoration(
+                      color: hexToColor(fHex),
+                      border: Border.all(color: Colors.black26),
+                    ),
+                  ),
+                  selected: ann.fillColor?.toLowerCase() == fHex,
+                  onSelected: (_) => ctrl.patchAnnotation(
+                    ann.id,
+                    (cur) => cur.copyWith(fillColor: fHex),
+                  ),
+                ),
+              Text(
+                '边框:',
+                style: TextStyle(fontSize: AppTypography.caption, color: c.mutedText),
+              ),
+              for (final bw in const [0.0, 1.0, 2.0])
+                ChoiceChip(
+                  label: Text(bw == 0 ? '无' : '${bw.toInt()}pt'),
+                  selected: (ann.borderWidth - bw).abs() < 0.2,
+                  onSelected: (_) => ctrl.patchAnnotation(
+                    ann.id,
+                    (cur) => cur.copyWith(
+                      borderWidth: bw,
+                      borderColor: bw > 0
+                          ? (cur.borderColor ?? '#94a3b8')
+                          : cur.borderColor,
+                    ),
+                  ),
+                ),
+            ],
+          ),
           const SizedBox(height: 12),
+        ],
+
+        if (ann.kind == AnnotationKind.stamp) ...[
+          Text(
+            '图章印框',
+            style: TextStyle(fontSize: AppTypography.caption, color: c.mutedText),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            children: [
+              for (final s in const [
+                ('box', '单框'),
+                ('doubleBox', '双框'),
+                ('oval', '椭圆'),
+              ])
+                ChoiceChip(
+                  label: Text(s.$2),
+                  selected: ann.stampShape == s.$1,
+                  onSelected: (_) => ctrl.patchAnnotation(
+                    ann.id,
+                    (cur) => cur.copyWith(stampShape: s.$1),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+        ],
+
+        if (ann.kind == AnnotationKind.measure) ...[
+          Row(
+            children: [
+              Text(
+                '单位与比例尺',
+                style: TextStyle(fontSize: AppTypography.caption, color: c.mutedText),
+              ),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: () => showMeasureCalibrationDialog(
+                  context,
+                  ctrl,
+                  selectedMeasure: ann,
+                ),
+                icon: const Icon(Icons.tune_rounded, size: 14),
+                label: const Text('反算校准…'),
+              ),
+            ],
+          ),
+          Wrap(
+            spacing: 6,
+            children: [
+              for (final u in kMeasureUnits)
+                ChoiceChip(
+                  label: Text(u),
+                  selected: ann.unit == u,
+                  onSelected: (_) => ctrl.patchAnnotation(
+                    ann.id,
+                    (cur) => cur.copyWith(unit: u),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+        ],
+
+        if (ann.kind == AnnotationKind.text ||
+            ann.kind == AnnotationKind.stamp ||
+            ann.kind == AnnotationKind.image ||
+            ann.kind == AnnotationKind.signature ||
+            ann.kind == AnnotationKind.rect ||
+            ann.kind == AnnotationKind.redact) ...[
+          Row(
+            children: [
+              Text(
+                '旋转角度',
+                style: TextStyle(fontSize: AppTypography.caption, color: c.mutedText),
+              ),
+              const Spacer(),
+              Text(
+                '${ann.rotate % 360}°',
+                style: const TextStyle(fontSize: AppTypography.body),
+              ),
+              const SizedBox(width: 6),
+              TextButton(
+                onPressed: ann.rotate % 360 == 0
+                    ? null
+                    : () => ctrl.patchAnnotation(
+                          ann.id,
+                          (cur) => cur.copyWith(rotate: 0),
+                        ),
+                child: const Text('归零'),
+              ),
+            ],
+          ),
+          Slider(
+            min: 0,
+            max: 359,
+            divisions: 359,
+            value: ((ann.rotate % 360) + 360) % 360.0,
+            onChangeStart: (_) => ctrl.beginAnnotBatch(),
+            onChanged: (v) => ctrl.patchAnnotation(
+              ann.id,
+              (cur) => cur.copyWith(rotate: v.round() % 360),
+              recordHistory: false,
+            ),
+            onChangeEnd: (_) => ctrl.commitAnnotBatch(),
+          ),
         ],
 
         if (showTextContent) ...[
@@ -907,29 +1207,60 @@ class _ZBtn extends StatelessWidget {
   }
 }
 
-class _AnnotationsListTab extends StatelessWidget {
+class _AnnotationsListTab extends StatefulWidget {
   const _AnnotationsListTab({required this.controller});
   final EditorController controller;
 
   @override
+  State<_AnnotationsListTab> createState() => _AnnotationsListTabState();
+}
+
+class _AnnotationsListTabState extends State<_AnnotationsListTab> {
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _searchCtrl.text = widget.controller.listSearchQuery;
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _exportAnnotations(bool asMarkdown) async {
+    final ctrl = widget.controller;
+    if (ctrl.annotations.isEmpty) {
+      ctrl.showToast('当前没有可导出的批注');
+      return;
+    }
+    final ext = asMarkdown ? 'md' : 'txt';
+    final path = await NativeBridge.pickSaveFile(
+      dialogTitle: asMarkdown ? '导出批注为 Markdown' : '导出批注为纯文本',
+      fileName: '${ctrl.fileStem}_annotations.$ext',
+      filterLabel: asMarkdown ? 'Markdown 文件 (*.md)' : '纯文本 (*.txt)',
+      ext: ext,
+    );
+    if (path != null && path.trim().isNotEmpty) {
+      await ctrl.exportAnnotationsToFile(
+        targetPath: path,
+        asMarkdown: asMarkdown,
+      );
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final controller = widget.controller;
     final c = context.appColors;
-    final items = controller.annotations.where((a) {
-      if (controller.listCurrentPageOnly &&
-          a.page != controller.currentPage - 1) {
-        return false;
-      }
-      if (controller.listKindFilter != null &&
-          a.kind != controller.listKindFilter) {
-        return false;
-      }
-      return true;
-    }).toList();
+    final items = controller.filteredAnnotations;
 
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 6),
           child: Row(
             children: [
               DesktopHoverContainer(
@@ -1008,6 +1339,160 @@ class _AnnotationsListTab extends StatelessWidget {
                   },
                 ),
               ),
+                const SizedBox(width: 4),
+              PopupMenuButton<String?>(
+                tooltip: '按颜色筛选批注',
+                onSelected: (hex) {
+                  controller.listColorFilter = hex == '__all__' ? null : hex;
+                  controller.refresh();
+                },
+                itemBuilder: (_) => [
+                  const PopupMenuItem<String?>(
+                    value: '__all__',
+                    child: Text('全部颜色'),
+                  ),
+                  for (final hex in kAnnotationPalette)
+                    PopupMenuItem<String?>(
+                      value: hex,
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 14,
+                            height: 14,
+                            decoration: BoxDecoration(
+                              color: hexToColor(hex),
+                              shape: BoxShape.circle,
+                              border: Border.all(color: Colors.black26),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(hex.toUpperCase()),
+                        ],
+                      ),
+                    ),
+                ],
+                child: Container(
+                  width: 32,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: controller.listColorFilter != null
+                        ? c.accentSoft
+                        : c.subtleFill,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(
+                      color: controller.listColorFilter != null
+                          ? c.accent
+                          : c.border,
+                    ),
+                  ),
+                  child: Center(
+                    child: Container(
+                      width: 14,
+                      height: 14,
+                      decoration: BoxDecoration(
+                        color: controller.listColorFilter != null
+                            ? hexToColor(controller.listColorFilter!)
+                            : Colors.transparent,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: controller.listColorFilter != null
+                              ? c.accent
+                              : c.mutedText,
+                          width: 1.5,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              PopupMenuButton<String>(
+                tooltip: '导出批注汇总',
+                onSelected: (v) => _exportAnnotations(v == 'md'),
+                itemBuilder: (_) => const [
+                  PopupMenuItem(
+                    value: 'md',
+                    child: DesktopMenuItemRow(
+                      icon: Icons.description_outlined,
+                      label: '导出 Markdown (.md)',
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'txt',
+                    child: DesktopMenuItemRow(
+                      icon: Icons.notes_rounded,
+                      label: '导出纯文本 (.txt)',
+                    ),
+                  ),
+                ],
+                child: Container(
+                  width: 32,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: c.subtleFill,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(color: c.border),
+                  ),
+                  child: Icon(
+                    Icons.ios_share_rounded,
+                    size: 16,
+                    color: c.mutedText,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _searchCtrl,
+                  style: const TextStyle(fontSize: AppTypography.caption),
+                  decoration: AppTheme.compactInputDecoration(c).copyWith(
+                    hintText: '筛选批注内容或关键字…',
+                    prefixIcon: Icon(
+                      Icons.search_rounded,
+                      size: 14,
+                      color: c.mutedText,
+                    ),
+                    suffixIcon: controller.listSearchQuery.isEmpty
+                        ? null
+                        : IconButton(
+                            icon: const Icon(Icons.clear_rounded, size: 14),
+                            padding: EdgeInsets.zero,
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              controller.listSearchQuery = '';
+                              controller.refresh();
+                            },
+                          ),
+                  ),
+                  onChanged: (v) {
+                    controller.listSearchQuery = v;
+                    controller.refresh();
+                  },
+                ),
+              ),
+              if (controller.listColorFilter != null) ...[
+                const SizedBox(width: 6),
+                InputChip(
+                  label: Container(
+                    width: 10,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: hexToColor(controller.listColorFilter!),
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  onDeleted: () {
+                    controller.listColorFilter = null;
+                    controller.refresh();
+                  },
+                ),
+              ],
             ],
           ),
         ),
@@ -1126,26 +1611,199 @@ class _OutlineTab extends StatelessWidget {
   const _OutlineTab({required this.controller});
   final EditorController controller;
 
+  Future<void> _promptAddBookmark(
+    BuildContext context, {
+    List<int> parentPath = const [],
+  }) async {
+    final titleCtrl = TextEditingController(
+      text: '第 ${controller.currentPage} 页书签',
+    );
+    final pageCtrl = TextEditingController(
+      text: controller.currentPage.toString(),
+    );
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: DesktopDialogHeader(
+          icon: Icons.bookmark_add_outlined,
+          title: parentPath.isEmpty ? '添加根书签' : '添加子书签',
+          onClose: () => Navigator.of(ctx).pop(false),
+        ),
+        content: SizedBox(
+          width: 340,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: titleCtrl,
+                autofocus: true,
+                decoration: AppTheme.compactInputDecoration(ctx.appColors)
+                    .copyWith(labelText: '书签标题'),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: pageCtrl,
+                keyboardType: TextInputType.number,
+                decoration: AppTheme.compactInputDecoration(ctx.appColors)
+                    .copyWith(labelText: '目标页码 (1 - ${controller.pageCount})'),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('添加'),
+          ),
+        ],
+      ),
+    );
+    final title = titleCtrl.text.trim();
+    final page = int.tryParse(pageCtrl.text.trim()) ?? controller.currentPage;
+    titleCtrl.dispose();
+    pageCtrl.dispose();
+    if (ok == true && title.isNotEmpty) {
+      controller.addOutlineBookmark(
+        title: title,
+        pageNumber: page,
+        parentPath: parentPath,
+      );
+    }
+  }
+
+  Future<void> _promptEditBookmark(
+    BuildContext context,
+    PdfOutlineNode node,
+    List<int> path,
+  ) async {
+    final titleCtrl = TextEditingController(text: node.title);
+    final pageCtrl = TextEditingController(
+      text: (node.dest?.pageNumber ?? controller.currentPage).toString(),
+    );
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: DesktopDialogHeader(
+          icon: Icons.edit_outlined,
+          title: '编辑书签',
+          onClose: () => Navigator.of(ctx).pop(false),
+        ),
+        content: SizedBox(
+          width: 340,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: titleCtrl,
+                autofocus: true,
+                decoration: AppTheme.compactInputDecoration(ctx.appColors)
+                    .copyWith(labelText: '书签标题'),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: pageCtrl,
+                keyboardType: TextInputType.number,
+                decoration: AppTheme.compactInputDecoration(ctx.appColors)
+                    .copyWith(labelText: '目标页码 (1 - ${controller.pageCount})'),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+    final title = titleCtrl.text.trim();
+    final page = int.tryParse(pageCtrl.text.trim());
+    titleCtrl.dispose();
+    pageCtrl.dispose();
+    if (ok == true && title.isNotEmpty) {
+      controller.renameOutlineBookmark(path, title: title, pageNumber: page);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.appColors;
-    if (controller.outlineNodes.isEmpty) {
-      return Center(
-        child: Text(
-          '当前文档无书签大纲',
-          style: TextStyle(fontSize: AppTypography.body, color: c.mutedText),
-        ),
-      );
-    }
-    return ListView(
-      padding: const EdgeInsets.symmetric(vertical: 6),
+    final hasDoc = controller.hasDocument;
+
+    return Column(
       children: [
-        for (final node in controller.outlineNodes)
-          _OutlineNodeTile(
-            node: node,
-            depth: 0,
-            controller: controller,
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  style: AppTheme.tonalActionButtonStyle(c),
+                  onPressed: hasDoc ? () => _promptAddBookmark(context) : null,
+                  icon: const Icon(Icons.bookmark_add_outlined, size: 15),
+                  label: Text('为第 ${controller.currentPage} 页加书签'),
+                ),
+              ),
+              if (controller.hasCustomOutlines) ...[
+                const SizedBox(width: 6),
+                DesktopHoverContainer(
+                  tooltip: '已修改书签，保存文档时将写入 PDF',
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                  borderRadius: 6,
+                  baseColor: const Color(0x18F59E0B),
+                  borderColor: const Color(0x66D97706),
+                  builder: (context, _, _) => const Text(
+                    '待保存',
+                    style: TextStyle(
+                      fontSize: AppTypography.caption,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFFD97706),
+                    ),
+                  ),
+                ),
+              ],
+            ],
           ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: controller.outlineNodes.isEmpty
+              ? Center(
+                  child: Text(
+                    '当前文档无书签大纲',
+                    style: TextStyle(
+                      fontSize: AppTypography.body,
+                      color: c.mutedText,
+                    ),
+                  ),
+                )
+              : ListView(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  children: [
+                    for (var i = 0; i < controller.outlineNodes.length; i++)
+                      _OutlineNodeTile(
+                        node: controller.outlineNodes[i],
+                        path: [i],
+                        siblingCount: controller.outlineNodes.length,
+                        depth: 0,
+                        controller: controller,
+                        onAddChild: (path) =>
+                            _promptAddBookmark(context, parentPath: path),
+                        onEditNode: (node, path) =>
+                            _promptEditBookmark(context, node, path),
+                      ),
+                  ],
+                ),
+        ),
       ],
     );
   }
@@ -1154,13 +1812,21 @@ class _OutlineTab extends StatelessWidget {
 class _OutlineNodeTile extends StatefulWidget {
   const _OutlineNodeTile({
     required this.node,
+    required this.path,
+    required this.siblingCount,
     required this.depth,
     required this.controller,
+    required this.onAddChild,
+    required this.onEditNode,
   });
 
   final PdfOutlineNode node;
+  final List<int> path;
+  final int siblingCount;
   final int depth;
   final EditorController controller;
+  final ValueChanged<List<int>> onAddChild;
+  final void Function(PdfOutlineNode node, List<int> path) onEditNode;
 
   @override
   State<_OutlineNodeTile> createState() => _OutlineNodeTileState();
@@ -1174,6 +1840,7 @@ class _OutlineNodeTileState extends State<_OutlineNodeTile> {
     final c = context.appColors;
     final hasChildren = widget.node.children.isNotEmpty;
     final dest = widget.node.dest;
+    final idx = widget.path.last;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1210,8 +1877,8 @@ class _OutlineNodeTileState extends State<_OutlineNodeTile> {
                 if (hasChildren)
                   DesktopHoverContainer(
                     tooltip: _expanded ? '折叠子书签' : '展开子书签',
-                    width: 28,
-                    height: 28,
+                    width: 24,
+                    height: 24,
                     borderRadius: 5,
                     hoverColor: c.accentSoft,
                     hoverBorderColor: c.hoverBorder,
@@ -1221,13 +1888,13 @@ class _OutlineNodeTileState extends State<_OutlineNodeTile> {
                         _expanded
                             ? Icons.keyboard_arrow_down_rounded
                             : Icons.keyboard_arrow_right_rounded,
-                        size: 18,
+                        size: 16,
                         color: chevronHover ? c.accent : c.mutedText,
                       ),
                     ),
                   )
                 else
-                  const SizedBox(width: 28),
+                  const SizedBox(width: 24),
                 const SizedBox(width: 2),
                 Expanded(
                   child: Text(
@@ -1244,7 +1911,7 @@ class _OutlineNodeTileState extends State<_OutlineNodeTile> {
                   ),
                 ),
                 if (dest != null) ...[
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 4),
                   Text(
                     '${dest.pageNumber}',
                     style: TextStyle(
@@ -1253,16 +1920,72 @@ class _OutlineNodeTileState extends State<_OutlineNodeTile> {
                     ),
                   ),
                 ],
+                PopupMenuButton<String>(
+                  tooltip: '编辑此书签',
+                  padding: EdgeInsets.zero,
+                  iconSize: 15,
+                  onSelected: (cmd) {
+                    switch (cmd) {
+                      case 'edit':
+                        widget.onEditNode(widget.node, widget.path);
+                        break;
+                      case 'add_child':
+                        widget.onAddChild(widget.path);
+                        break;
+                      case 'up':
+                        widget.controller.moveOutlineBookmark(widget.path, -1);
+                        break;
+                      case 'down':
+                        widget.controller.moveOutlineBookmark(widget.path, 1);
+                        break;
+                      case 'promote':
+                        widget.controller.promoteOutlineBookmark(widget.path);
+                        break;
+                      case 'demote':
+                        widget.controller.demoteOutlineBookmark(widget.path);
+                        break;
+                      case 'delete':
+                        widget.controller.deleteOutlineBookmark(widget.path);
+                        break;
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    const PopupMenuItem(value: 'edit', child: Text('重命名 / 改页码')),
+                    const PopupMenuItem(value: 'add_child', child: Text('添加子书签')),
+                    if (idx > 0)
+                      const PopupMenuItem(value: 'up', child: Text('上移')),
+                    if (idx + 1 < widget.siblingCount)
+                      const PopupMenuItem(value: 'down', child: Text('下移')),
+                    if (widget.depth > 0)
+                      const PopupMenuItem(value: 'promote', child: Text('升级为上一层')),
+                    if (idx > 0)
+                      const PopupMenuItem(value: 'demote', child: Text('降级为子书签')),
+                    const PopupMenuDivider(height: 6),
+                    const PopupMenuItem(
+                      value: 'delete',
+                      child: Text('删除书签', style: TextStyle(color: AppTheme.danger)),
+                    ),
+                  ],
+                  child: Icon(
+                    Icons.more_vert_rounded,
+                    size: 16,
+                    color: hovered ? c.accent : c.mutedText,
+                  ),
+                ),
               ],
             ),
           ),
         ),
         if (hasChildren && _expanded)
-          for (final child in widget.node.children)
+          for (var i = 0; i < widget.node.children.length; i++)
             _OutlineNodeTile(
-              node: child,
+              node: widget.node.children[i],
+              path: [...widget.path, i],
+              siblingCount: widget.node.children.length,
               depth: widget.depth + 1,
               controller: widget.controller,
+              onAddChild: widget.onAddChild,
+              onEditNode: widget.onEditNode,
             ),
       ],
     );

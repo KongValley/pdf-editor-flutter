@@ -1,17 +1,23 @@
 import 'dart:math' as math;
 
 enum EditorTool {
-  select('选择', '选择 / 移动批注与选区复制 (V)', 'V'),
+  select('选择', '选择 / 移动与 Alt+拖拽框选批注 (V)', 'V'),
   highlight('高亮', '高亮：划选文本或拖拽框选 (H)', 'H'),
+  underline('下划线', '文字下划线标记 (U)', 'U'),
+  strikeout('删除线', '文字删除线标记 (K)', 'K'),
+  squiggly('波浪线', '文字波浪线标记 (Q)', 'Q'),
   rect('矩形', '矩形框 (R)', 'R'),
   ellipse('椭圆', '椭圆框 (O)', 'O'),
   ink('画笔', '自由绘制 (P)', 'P'),
+  eraser('橡皮', '橡皮擦：分段擦除画笔与签名 (E)', 'E'),
   arrow('箭头', '箭头标注 (A)', 'A'),
-  measure('测量', '距离测量 mm (M)', 'M'),
+  measure('测量', '距离测量与比例尺校准 (M)', 'M'),
   text('文字', '插入文字批注 (T)', 'T'),
   note('便签', '插入便签 (N)', 'N'),
-  stamp('图章', '插入图章 (S)', 'S'),
-  image('图片', '插入图片 PNG/JPEG (I)', 'I');
+  stamp('图章', '插入图章或自定义图章 (S)', 'S'),
+  signature('签名', '手写签名板与签名库 (G)', 'G'),
+  image('图片', '插入图片 (I)', 'I'),
+  redact('涂黑', '密文涂黑标记（可物理清除底层内容） (X)', 'X');
 
   const EditorTool(this.label, this.tooltip, this.shortcutKey);
   final String label;
@@ -23,15 +29,21 @@ enum EditorTool {
   AnnotationKind? get annotationKind => switch (this) {
         EditorTool.select => null,
         EditorTool.highlight => AnnotationKind.highlight,
+        EditorTool.underline => AnnotationKind.underline,
+        EditorTool.strikeout => AnnotationKind.strikeout,
+        EditorTool.squiggly => AnnotationKind.squiggly,
         EditorTool.rect => AnnotationKind.rect,
         EditorTool.ellipse => AnnotationKind.ellipse,
         EditorTool.ink => AnnotationKind.ink,
+        EditorTool.eraser => null,
         EditorTool.arrow => AnnotationKind.arrow,
         EditorTool.measure => AnnotationKind.measure,
         EditorTool.text => AnnotationKind.text,
         EditorTool.note => AnnotationKind.note,
         EditorTool.stamp => AnnotationKind.stamp,
+        EditorTool.signature => AnnotationKind.signature,
         EditorTool.image => AnnotationKind.image,
+        EditorTool.redact => AnnotationKind.redact,
       };
 }
 
@@ -68,6 +80,9 @@ enum StampPreset {
 
 enum AnnotationKind {
   highlight('highlight', '高亮'),
+  underline('underline', '下划线'),
+  strikeout('strikeout', '删除线'),
+  squiggly('squiggly', '波浪线'),
   rect('rect', '矩形'),
   ellipse('ellipse', '椭圆'),
   ink('ink', '涂鸦'),
@@ -76,7 +91,9 @@ enum AnnotationKind {
   text('text', '文字'),
   note('note', '便签'),
   image('image', '图片'),
-  stamp('stamp', '图章');
+  stamp('stamp', '图章'),
+  signature('signature', '签名'),
+  redact('redact', '密文涂黑');
 
   const AnnotationKind(this.wireName, this.label);
   final String wireName;
@@ -179,6 +196,9 @@ const List<String> kAnnotationPalette = [
 
 const Map<AnnotationKind, ToolStyleDefaults> kToolDefaults = {
   AnnotationKind.highlight: ToolStyleDefaults(colorHex: '#ffe066', opacity: 0.26, thickness: 1, fontSize: 14),
+  AnnotationKind.underline: ToolStyleDefaults(colorHex: '#e03131', opacity: 1.0, thickness: 1.4, fontSize: 14),
+  AnnotationKind.strikeout: ToolStyleDefaults(colorHex: '#e03131', opacity: 1.0, thickness: 1.4, fontSize: 14),
+  AnnotationKind.squiggly: ToolStyleDefaults(colorHex: '#e03131', opacity: 1.0, thickness: 1.3, fontSize: 14),
   AnnotationKind.rect: ToolStyleDefaults(colorHex: '#e03131', opacity: 1.0, thickness: 1.5, fontSize: 14),
   AnnotationKind.ellipse: ToolStyleDefaults(colorHex: '#e03131', opacity: 1.0, thickness: 1.5, fontSize: 14),
   AnnotationKind.ink: ToolStyleDefaults(colorHex: '#e03131', opacity: 1.0, thickness: 2.0, fontSize: 14),
@@ -187,7 +207,9 @@ const Map<AnnotationKind, ToolStyleDefaults> kToolDefaults = {
   AnnotationKind.text: ToolStyleDefaults(colorHex: '#212529', opacity: 1.0, thickness: 1, fontSize: 14),
   AnnotationKind.note: ToolStyleDefaults(colorHex: '#f7c948', opacity: 1.0, thickness: 1, fontSize: 12),
   AnnotationKind.stamp: ToolStyleDefaults(colorHex: '#e03131', opacity: 0.95, thickness: 1.5, fontSize: 16),
+  AnnotationKind.signature: ToolStyleDefaults(colorHex: '#1e293b', opacity: 1.0, thickness: 2.2, fontSize: 14),
   AnnotationKind.image: ToolStyleDefaults(colorHex: '#212529', opacity: 1.0, thickness: 1, fontSize: 14),
+  AnnotationKind.redact: ToolStyleDefaults(colorHex: '#000000', opacity: 0.86, thickness: 1.5, fontSize: 12),
 };
 
 /// 与原 Electron 版 /PdEditorData 与 .pdfanno.json 完全兼容的批注模型
@@ -209,9 +231,18 @@ class PdfAnnotationItem {
     this.text = '',
     this.fontSize = 14,
     this.fontFamily,
+    this.bold = false,
+    this.italic = false,
+    this.textAlign = 'left',
+    this.fillColor,
+    this.borderColor,
+    this.borderWidth = 0.0,
+    this.measureScaleRatio = 1.0,
     this.rotate = 0,
     this.stampKey = 'approved',
+    this.stampShape = 'box',
     this.label = '已批准',
+    this.strokeGroups = const [],
     this.imgId = '',
     this.refPath = '',
   });
@@ -232,15 +263,27 @@ class PdfAnnotationItem {
   final String text;
   final double fontSize;
   final String? fontFamily;
+  final bool bold;
+  final bool italic;
+  final String textAlign; // left | center | right
+  final String? fillColor;
+  final String? borderColor;
+  final double borderWidth;
+  final double measureScaleRatio;
   final int rotate;
   final String stampKey;
+  final String stampShape; // box | doubleBox | oval
   final String label;
+  final List<List<PdfPoint>> strokeGroups;
   final String imgId;
   final String refPath;
 
   PdfRectBox get effectiveBounds {
     if (kind == AnnotationKind.ink && points.isNotEmpty) {
       return PdfRectBox.fromPoints(points);
+    }
+    if (kind == AnnotationKind.signature && strokeGroups.isNotEmpty) {
+      return PdfRectBox.fromPoints([for (final g in strokeGroups) ...g]);
     }
     if ((kind == AnnotationKind.arrow || kind == AnnotationKind.measure) &&
         from != null &&
@@ -257,7 +300,14 @@ class PdfAnnotationItem {
       return compact.length > 20 ? '${compact.substring(0, 20)}…' : compact;
     }
     if (kind == AnnotationKind.stamp) return label;
+    if (kind == AnnotationKind.signature) {
+      return label.trim().isEmpty ? '手写签名' : '签名：${label.trim()}';
+    }
     if (kind == AnnotationKind.measure) return '距离测量';
+    if (kind == AnnotationKind.redact) {
+      final t = text.trim();
+      return t.isEmpty ? '待涂黑密文' : '涂黑：$t';
+    }
     return kind.label;
   }
 
@@ -279,9 +329,20 @@ class PdfAnnotationItem {
     double? fontSize,
     String? fontFamily,
     bool clearFontFamily = false,
+    bool? bold,
+    bool? italic,
+    String? textAlign,
+    String? fillColor,
+    bool clearFillColor = false,
+    String? borderColor,
+    bool clearBorderColor = false,
+    double? borderWidth,
+    double? measureScaleRatio,
     int? rotate,
     String? stampKey,
+    String? stampShape,
     String? label,
+    List<List<PdfPoint>>? strokeGroups,
     String? imgId,
     String? refPath,
   }) {
@@ -302,9 +363,18 @@ class PdfAnnotationItem {
       text: text ?? this.text,
       fontSize: fontSize ?? this.fontSize,
       fontFamily: clearFontFamily ? null : (fontFamily ?? this.fontFamily),
+      bold: bold ?? this.bold,
+      italic: italic ?? this.italic,
+      textAlign: textAlign ?? this.textAlign,
+      fillColor: clearFillColor ? null : (fillColor ?? this.fillColor),
+      borderColor: clearBorderColor ? null : (borderColor ?? this.borderColor),
+      borderWidth: borderWidth ?? this.borderWidth,
+      measureScaleRatio: measureScaleRatio ?? this.measureScaleRatio,
       rotate: rotate ?? this.rotate,
       stampKey: stampKey ?? this.stampKey,
+      stampShape: stampShape ?? this.stampShape,
       label: label ?? this.label,
+      strokeGroups: strokeGroups ?? this.strokeGroups,
       imgId: imgId ?? this.imgId,
       refPath: refPath ?? this.refPath,
     );
@@ -315,6 +385,12 @@ class PdfAnnotationItem {
       bbox: bbox.translate(dx, dy),
       points: kind == AnnotationKind.ink
           ? points.map((p) => p.translate(dx, dy)).toList()
+          : null,
+      strokeGroups: kind == AnnotationKind.signature
+          ? [
+              for (final g in strokeGroups)
+                [for (final p in g) p.translate(dx, dy)],
+            ]
           : null,
       from: from?.translate(dx, dy),
       to: to?.translate(dx, dy),
@@ -335,13 +411,30 @@ class PdfAnnotationItem {
     switch (kind) {
       case AnnotationKind.highlight:
         break;
+      case AnnotationKind.underline:
+      case AnnotationKind.strikeout:
+      case AnnotationKind.squiggly:
+        map['thickness'] = thickness;
+        break;
       case AnnotationKind.rect:
       case AnnotationKind.ellipse:
         map['thickness'] = thickness;
+        if (fillColor != null && fillColor!.isNotEmpty) {
+          map['fillColor'] = fillColor;
+        }
+        if (rotate != 0) map['rotate'] = rotate;
         break;
       case AnnotationKind.ink:
         map['points'] = points.map((p) => p.toJson()).toList();
         map['thickness'] = thickness;
+        break;
+      case AnnotationKind.signature:
+        map['thickness'] = thickness;
+        if (label.isNotEmpty) map['label'] = label;
+        if (rotate != 0) map['rotate'] = rotate;
+        map['strokeGroups'] = [
+          for (final g in strokeGroups) [for (final p in g) p.toJson()],
+        ];
         break;
       case AnnotationKind.arrow:
         map['from'] = (from ?? const PdfPoint(0, 0)).toJson();
@@ -353,6 +446,9 @@ class PdfAnnotationItem {
         map['to'] = (to ?? const PdfPoint(0, 0)).toJson();
         map['thickness'] = thickness;
         map['unit'] = unit;
+        if (measureScaleRatio != 1.0) {
+          map['scaleRatio'] = measureScaleRatio;
+        }
         break;
       case AnnotationKind.text:
         map['text'] = text;
@@ -360,6 +456,16 @@ class PdfAnnotationItem {
         if (fontFamily != null && fontFamily!.isNotEmpty) {
           map['fontFamily'] = fontFamily;
         }
+        if (bold) map['bold'] = true;
+        if (italic) map['italic'] = true;
+        if (textAlign != 'left') map['textAlign'] = textAlign;
+        if (fillColor != null && fillColor!.isNotEmpty) {
+          map['fillColor'] = fillColor;
+        }
+        if (borderColor != null && borderColor!.isNotEmpty) {
+          map['borderColor'] = borderColor;
+        }
+        if (borderWidth > 0) map['borderWidth'] = borderWidth;
         map['rotate'] = rotate;
         break;
       case AnnotationKind.note:
@@ -377,7 +483,12 @@ class PdfAnnotationItem {
         if (fontFamily != null && fontFamily!.isNotEmpty) {
           map['fontFamily'] = fontFamily;
         }
+        if (stampShape != 'box') map['stampShape'] = stampShape;
         map['rotate'] = rotate;
+        break;
+      case AnnotationKind.redact:
+        if (text.isNotEmpty) map['text'] = text;
+        if (rotate != 0) map['rotate'] = rotate;
         break;
     }
     return map;
@@ -429,6 +540,24 @@ class PdfAnnotationItem {
       }
     }
 
+    final strokeGroups = <List<PdfPoint>>[];
+    if (json['strokeGroups'] is List) {
+      for (final g in json['strokeGroups'] as List) {
+        if (g is! List) continue;
+        final pts = <PdfPoint>[];
+        for (final p in g) {
+          if (p is Map &&
+              p['x'] is num &&
+              p['y'] is num &&
+              (p['x'] as num).isFinite &&
+              (p['y'] as num).isFinite) {
+            pts.add(PdfPoint((p['x'] as num).toDouble(), (p['y'] as num).toDouble()));
+          }
+        }
+        if (pts.isNotEmpty) strokeGroups.add(pts);
+      }
+    }
+
     PdfPoint? parsePt(Object? rawPt) {
       if (rawPt is Map &&
           rawPt['x'] is num &&
@@ -448,8 +577,27 @@ class PdfAnnotationItem {
             ? (json['fontSize'] as num).toDouble().clamp(6.0, 144.0)
             : 14.0;
     final fontFamily = json['fontFamily'] is String ? json['fontFamily'] as String : null;
+    final bold = json['bold'] == true;
+    final italic = json['italic'] == true;
+    final alignRaw = json['textAlign'] as String?;
+    final textAlign =
+        alignRaw == 'center' || alignRaw == 'right' ? alignRaw! : 'left';
+    final fillColor = json['fillColor'] is String ? json['fillColor'] as String : null;
+    final borderColor =
+        json['borderColor'] is String ? json['borderColor'] as String : null;
+    final borderWidth =
+        json['borderWidth'] is num && (json['borderWidth'] as num).isFinite
+            ? (json['borderWidth'] as num).toDouble().clamp(0.0, 12.0)
+            : 0.0;
+    final scaleRatio =
+        json['scaleRatio'] is num &&
+                (json['scaleRatio'] as num).isFinite &&
+                (json['scaleRatio'] as num) > 0
+            ? (json['scaleRatio'] as num).toDouble().clamp(0.0001, 100000.0)
+            : 1.0;
     final rotate = json['rotate'] is num ? (json['rotate'] as num).toInt() : 0;
     final stampKey = json['stampKey'] is String ? json['stampKey'] as String : 'approved';
+    final stampShape = json['stampShape'] is String ? json['stampShape'] as String : 'box';
     final imgId = json['imgId'] is String ? json['imgId'] as String : '';
     final refPath = json['refPath'] is String ? json['refPath'] as String : '';
     final unit = json['unit'] is String ? json['unit'] as String : 'mm';
@@ -471,9 +619,18 @@ class PdfAnnotationItem {
       text: text,
       fontSize: fontSize,
       fontFamily: fontFamily,
+      bold: bold,
+      italic: italic,
+      textAlign: textAlign,
+      fillColor: fillColor,
+      borderColor: borderColor,
+      borderWidth: borderWidth,
+      measureScaleRatio: scaleRatio,
       rotate: rotate,
       stampKey: stampKey,
+      stampShape: stampShape,
       label: label,
+      strokeGroups: strokeGroups,
       imgId: imgId,
       refPath: refPath,
     );

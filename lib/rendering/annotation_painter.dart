@@ -105,12 +105,93 @@ void paintAnnotationOnCanvas({
       canvas.drawRect(rect, paint);
       break;
 
+    case AnnotationKind.underline:
+      final yPdf = ann.bbox.y + math.max(1.0, ann.thickness * 0.6);
+      final p1 = transform.pdfToScreen(PdfPoint(ann.bbox.x, yPdf));
+      final p2 = transform.pdfToScreen(PdfPoint(ann.bbox.right, yPdf));
+      canvas.drawLine(
+        p1,
+        p2,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeCap = StrokeCap.round
+          ..strokeWidth = math.max(1.0, ann.thickness * scale),
+      );
+      break;
+
+    case AnnotationKind.strikeout:
+      final yPdf = ann.bbox.y + ann.bbox.h * 0.48;
+      final p1 = transform.pdfToScreen(PdfPoint(ann.bbox.x, yPdf));
+      final p2 = transform.pdfToScreen(PdfPoint(ann.bbox.right, yPdf));
+      canvas.drawLine(
+        p1,
+        p2,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeCap = StrokeCap.round
+          ..strokeWidth = math.max(1.0, ann.thickness * scale),
+      );
+      break;
+
+    case AnnotationKind.squiggly:
+      final yBase = ann.bbox.y + math.max(1.4, ann.thickness * 0.8);
+      final s1 = transform.pdfToScreen(PdfPoint(ann.bbox.x, yBase));
+      final s2 = transform.pdfToScreen(PdfPoint(ann.bbox.right, yBase));
+      final dx = s2.dx - s1.dx;
+      final dy = s2.dy - s1.dy;
+      final totalLen = math.sqrt(dx * dx + dy * dy);
+      if (totalLen >= 2.0) {
+        final ux = dx / totalLen;
+        final uy = dy / totalLen;
+        final nx = -uy;
+        final ny = ux;
+        final amp = math.max(1.4, 1.8 * scale);
+        final step = math.max(3.5, 4.5 * scale);
+        final steps = math.max(2, (totalLen / step).round());
+        final path = Path()..moveTo(s1.dx, s1.dy);
+        for (var i = 1; i <= steps; i++) {
+          final frac = i / steps;
+          final sign = i.isOdd ? 1.0 : -1.0;
+          final px = s1.dx + dx * frac + nx * amp * sign;
+          final py = s1.dy + dy * frac + ny * amp * sign;
+          path.lineTo(px, py);
+        }
+        canvas.drawPath(
+          path,
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.stroke
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round
+            ..strokeWidth = math.max(1.0, ann.thickness * scale),
+        );
+      }
+      break;
+
     case AnnotationKind.rect:
+      final rotDeg = ((transform.viewRotationDeg - ann.rotate) % 360 + 360) % 360;
+      canvas.save();
+      if (rotDeg != 0) {
+        canvas.translate(rect.center.dx, rect.center.dy);
+        canvas.rotate(rotDeg * math.pi / 180.0);
+        canvas.translate(-rect.center.dx, -rect.center.dy);
+      }
+      if (ann.fillColor != null && ann.fillColor!.isNotEmpty) {
+        canvas.drawRect(
+          rect,
+          Paint()
+            ..color = hexToColor(ann.fillColor!, opacity: ann.opacity * 0.35)
+            ..style = PaintingStyle.fill,
+        );
+      }
       final paint = Paint()
         ..color = color
         ..style = PaintingStyle.stroke
         ..strokeWidth = ann.thickness * scale;
       canvas.drawRect(rect, paint);
+      canvas.restore();
       break;
 
     case AnnotationKind.ellipse:
@@ -207,7 +288,11 @@ void paintAnnotationOnCanvas({
       }
 
       final distPt = hypot(toPt.x - fromPt.x, toPt.y - fromPt.y);
-      final label = '${pointsToMm(distPt).toStringAsFixed(1)} mm';
+      final label = formatMeasurementDistance(
+        distPt,
+        unit: ann.unit,
+        scaleRatio: ann.measureScaleRatio,
+      );
       final tp = TextPainter(
         text: TextSpan(
           text: label,
@@ -233,12 +318,57 @@ void paintAnnotationOnCanvas({
       break;
 
     case AnnotationKind.text:
+      final frame = textBlockFrame(ann.bbox, ann.rotate);
+      final fontFamily =
+          (ann.fontFamily != null && ann.fontFamily!.isNotEmpty)
+              ? ann.fontFamily
+              : null;
+      final screenAngleDeg =
+          ((transform.viewRotationDeg - ann.rotate) % 360 + 360) % 360;
+      final rad = screenAngleDeg * math.pi / 180.0;
+
+      if ((ann.fillColor != null && ann.fillColor!.isNotEmpty) ||
+          (ann.borderColor != null && ann.borderWidth > 0)) {
+        final topLeftPos = transform.pdfToScreen(frame.origin);
+        final boxRect = Rect.fromLTWH(
+          topLeftPos.dx,
+          topLeftPos.dy,
+          frame.run * scale,
+          frame.stack * scale,
+        );
+        canvas.save();
+        canvas.translate(topLeftPos.dx, topLeftPos.dy);
+        if (screenAngleDeg != 0) canvas.rotate(rad);
+        canvas.translate(-topLeftPos.dx, -topLeftPos.dy);
+        final rrect = RRect.fromRectAndRadius(
+          boxRect,
+          Radius.circular(3.0 * scale),
+        );
+        if (ann.fillColor != null && ann.fillColor!.isNotEmpty) {
+          canvas.drawRRect(
+            rrect,
+            Paint()
+              ..color = hexToColor(ann.fillColor!, opacity: ann.opacity)
+              ..style = PaintingStyle.fill,
+          );
+        }
+        if (ann.borderColor != null &&
+            ann.borderColor!.isNotEmpty &&
+            ann.borderWidth > 0) {
+          canvas.drawRRect(
+            rrect,
+            Paint()
+              ..color = hexToColor(ann.borderColor!, opacity: ann.opacity)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = ann.borderWidth * scale,
+          );
+        }
+        canvas.restore();
+      }
+
       if (ann.text.isNotEmpty) {
-        final frame = textBlockFrame(ann.bbox, ann.rotate);
-        final fontFamily =
-            (ann.fontFamily != null && ann.fontFamily!.isNotEmpty)
-                ? ann.fontFamily
-                : null;
+        final fontWeight = ann.bold ? FontWeight.w700 : FontWeight.w400;
+        final fontStyle = ann.italic ? FontStyle.italic : FontStyle.normal;
         double measure(String s) {
           if (s.isEmpty) return 0;
           final tp = TextPainter(
@@ -247,6 +377,8 @@ void paintAnnotationOnCanvas({
               style: TextStyle(
                 fontSize: ann.fontSize,
                 fontFamily: fontFamily,
+                fontWeight: fontWeight,
+                fontStyle: fontStyle,
               ),
             ),
             textDirection: TextDirection.ltr,
@@ -254,19 +386,23 @@ void paintAnnotationOnCanvas({
           return tp.width;
         }
 
-        final lines = wrapText(ann.text, math.max(frame.run, 8), measure);
+        final usableRun = math.max(frame.run - 4.0, 8.0);
+        final lines = wrapText(ann.text, usableRun, measure);
         final lineHeight = ann.fontSize * 1.2;
-        final screenAngleDeg =
-            ((transform.viewRotationDeg - ann.rotate) % 360 + 360) % 360;
-        final rad = screenAngleDeg * math.pi / 180.0;
 
         for (var i = 0; i < lines.length; i++) {
           final line = lines[i];
           if (line.isEmpty) continue;
+          final lineWidthPt = measure(line);
+          final alignShiftPt = switch (ann.textAlign) {
+            'center' => math.max(0.0, (frame.run - lineWidthPt) / 2.0),
+            'right' => math.max(0.0, frame.run - lineWidthPt - 2.0),
+            _ => 2.0,
+          };
           final topLeftPdf = textLocalToPdf(
             ann.bbox,
             ann.rotate,
-            0,
+            alignShiftPt,
             i * lineHeight,
           );
           final pos = transform.pdfToScreen(topLeftPdf);
@@ -277,6 +413,8 @@ void paintAnnotationOnCanvas({
                 color: color,
                 fontSize: ann.fontSize * scale,
                 fontFamily: fontFamily,
+                fontWeight: fontWeight,
+                fontStyle: fontStyle,
                 height: 1.2,
               ),
             ),
@@ -322,6 +460,14 @@ void paintAnnotationOnCanvas({
       break;
 
     case AnnotationKind.stamp:
+      final screenAngleDeg =
+          ((transform.viewRotationDeg - ann.rotate) % 360 + 360) % 360;
+      canvas.save();
+      if (screenAngleDeg != 0) {
+        canvas.translate(rect.center.dx, rect.center.dy);
+        canvas.rotate(screenAngleDeg * math.pi / 180.0);
+        canvas.translate(-rect.center.dx, -rect.center.dy);
+      }
       final bg = Paint()
         ..color = color.withValues(alpha: 0.08 * ann.opacity)
         ..style = PaintingStyle.fill;
@@ -329,9 +475,28 @@ void paintAnnotationOnCanvas({
         ..color = color
         ..style = PaintingStyle.stroke
         ..strokeWidth = 2.0 * scale;
-      final rrect = RRect.fromRectAndRadius(rect, Radius.circular(4.0 * scale));
-      canvas.drawRRect(rrect, bg);
-      canvas.drawRRect(rrect, border);
+      if (ann.stampShape == 'oval') {
+        canvas.drawOval(rect, bg);
+        canvas.drawOval(rect, border);
+      } else {
+        final rrect = RRect.fromRectAndRadius(rect, Radius.circular(4.0 * scale));
+        canvas.drawRRect(rrect, bg);
+        canvas.drawRRect(rrect, border);
+        if (ann.stampShape == 'doubleBox' &&
+            rect.width > 16 &&
+            rect.height > 16) {
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(
+              rect.deflate(3.0 * scale),
+              Radius.circular(2.5 * scale),
+            ),
+            Paint()
+              ..color = color
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.1 * scale,
+          );
+        }
+      }
 
       if (ann.label.isNotEmpty) {
         final frame = textBlockFrame(ann.bbox, ann.rotate);
@@ -372,17 +537,50 @@ void paintAnnotationOnCanvas({
           ),
           textDirection: TextDirection.ltr,
         )..layout();
-        final center = rect.center;
-        final screenAngleDeg =
-            ((transform.viewRotationDeg - ann.rotate) % 360 + 360) % 360;
-        canvas.save();
-        canvas.translate(center.dx, center.dy);
-        if (screenAngleDeg != 0) {
-          canvas.rotate(screenAngleDeg * math.pi / 180.0);
-        }
-        tp.paint(canvas, Offset(-tp.width / 2, -tp.height / 2));
-        canvas.restore();
+        tp.paint(
+          canvas,
+          Offset(rect.center.dx - tp.width / 2, rect.center.dy - tp.height / 2),
+        );
       }
+      canvas.restore();
+      break;
+
+    case AnnotationKind.signature:
+      final screenAngleDeg =
+          ((transform.viewRotationDeg - ann.rotate) % 360 + 360) % 360;
+      canvas.save();
+      if (screenAngleDeg != 0) {
+        canvas.translate(rect.center.dx, rect.center.dy);
+        canvas.rotate(screenAngleDeg * math.pi / 180.0);
+        canvas.translate(-rect.center.dx, -rect.center.dy);
+      }
+      final paint = Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = ann.thickness * scale
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round;
+      for (final stroke in ann.strokeGroups) {
+        if (stroke.isEmpty) continue;
+        if (stroke.length == 1) {
+          final pt = transform.pdfToScreen(stroke.first);
+          canvas.drawCircle(
+            pt,
+            math.max(1.0, ann.thickness * scale * 0.5),
+            Paint()..color = color,
+          );
+          continue;
+        }
+        final path = Path();
+        final p0 = transform.pdfToScreen(stroke.first);
+        path.moveTo(p0.dx, p0.dy);
+        for (var i = 1; i < stroke.length; i++) {
+          final pi = transform.pdfToScreen(stroke[i]);
+          path.lineTo(pi.dx, pi.dy);
+        }
+        canvas.drawPath(path, paint);
+      }
+      canvas.restore();
       break;
 
     case AnnotationKind.image:
@@ -429,6 +627,44 @@ void paintAnnotationOnCanvas({
       }
       canvas.restore();
       break;
+
+    case AnnotationKind.redact:
+      canvas.drawRect(
+        rect,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.fill,
+      );
+      canvas.drawRect(
+        rect,
+        Paint()
+          ..color = const Color(0xFFE03131)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = math.max(1.2, 1.4 * scale),
+      );
+      if (ann.text.trim().isNotEmpty && rect.width > 18 && rect.height > 10) {
+        final tp = TextPainter(
+          text: TextSpan(
+            text: ann.text.trim(),
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: math.min(
+                rect.height * 0.65,
+                math.max(8.0, 10.0 * scale),
+              ),
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          maxLines: 1,
+          ellipsis: '…',
+          textDirection: TextDirection.ltr,
+        )..layout(maxWidth: math.max(8, rect.width - 4));
+        tp.paint(
+          canvas,
+          Offset(rect.center.dx - tp.width / 2, rect.center.dy - tp.height / 2),
+        );
+      }
+      break;
   }
 
   canvas.restore();
@@ -446,7 +682,19 @@ enum ResizeHandle {
   bottomRight,
   endpointFrom,
   endpointTo,
+  rotateHandle,
 }
+
+bool supportsRotationHandle(AnnotationKind kind) => switch (kind) {
+      AnnotationKind.text ||
+      AnnotationKind.stamp ||
+      AnnotationKind.image ||
+      AnnotationKind.signature ||
+      AnnotationKind.rect ||
+      AnnotationKind.redact =>
+        true,
+      _ => false,
+    };
 
 List<({ResizeHandle handle, Offset center})> handlesForAnnotation(
   PdfAnnotationItem ann,
@@ -474,6 +722,11 @@ List<({ResizeHandle handle, Offset center})> handlesForAnnotation(
     (handle: ResizeHandle.bottomLeft, center: r.bottomLeft),
     (handle: ResizeHandle.bottomCenter, center: r.bottomCenter),
     (handle: ResizeHandle.bottomRight, center: r.bottomRight),
+    if (supportsRotationHandle(ann.kind))
+      (
+        handle: ResizeHandle.rotateHandle,
+        center: Offset(r.topCenter.dx, r.topCenter.dy - 20.0),
+      ),
   ];
 }
 
@@ -487,6 +740,7 @@ class AnnotationOverlayPainter extends CustomPainter {
     this.moveOffsetScreen = Offset.zero,
     this.draftAnnotation,
     this.editingAnnotationId,
+    this.marqueeRectScreen,
     this.searchHighlights = const [],
     this.activeSearchIndex = -1,
   });
@@ -499,6 +753,7 @@ class AnnotationOverlayPainter extends CustomPainter {
   final Offset moveOffsetScreen;
   final PdfAnnotationItem? draftAnnotation;
   final String? editingAnnotationId;
+  final Rect? marqueeRectScreen;
   final List<({Rect rect, bool isCurrent})> searchHighlights;
   final int activeSearchIndex;
 
@@ -556,6 +811,30 @@ class AnnotationOverlayPainter extends CustomPainter {
       if (selectedIds.length == 1 && !ann.locked) {
         final handles = handlesForAnnotation(ann, transform);
         for (final h in handles) {
+          if (h.handle == ResizeHandle.rotateHandle) {
+            final topCenter = Offset(bounds.center.dx, bounds.top - 2);
+            canvas.drawLine(
+              topCenter,
+              h.center,
+              Paint()
+                ..color = const Color(0xFF2563EB)
+                ..strokeWidth = 1.2,
+            );
+            canvas.drawCircle(
+              h.center,
+              5.5,
+              Paint()..color = Colors.white,
+            );
+            canvas.drawCircle(
+              h.center,
+              5.5,
+              Paint()
+                ..color = const Color(0xFF10B981)
+                ..style = PaintingStyle.stroke
+                ..strokeWidth = 1.8,
+            );
+            continue;
+          }
           final isEndpoint = h.handle == ResizeHandle.endpointFrom ||
               h.handle == ResizeHandle.endpointTo;
           if (isEndpoint) {
@@ -586,6 +865,23 @@ class AnnotationOverlayPainter extends CustomPainter {
         }
       }
       canvas.restore();
+    }
+
+    // 5. 框选矩形 (Alt + Drag)
+    if (marqueeRectScreen != null && !marqueeRectScreen!.isEmpty) {
+      canvas.drawRect(
+        marqueeRectScreen!,
+        Paint()
+          ..color = const Color(0xFF2563EB).withValues(alpha: 0.12)
+          ..style = PaintingStyle.fill,
+      );
+      canvas.drawRect(
+        marqueeRectScreen!,
+        Paint()
+          ..color = const Color(0xFF2563EB)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.4,
+      );
     }
   }
 

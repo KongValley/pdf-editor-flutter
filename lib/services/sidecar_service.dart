@@ -1,7 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:pdfrx/pdfrx.dart';
+
 import '../models/annotation_model.dart';
+import 'pdf_outline_service.dart';
 import 'recent_and_log_service.dart';
 
 class SidecarData {
@@ -9,11 +12,13 @@ class SidecarData {
     required this.version,
     required this.annotations,
     required this.formValues,
+    this.outlines,
   });
 
   final int version;
   final List<PdfAnnotationItem> annotations;
   final Map<String, Object?> formValues;
+  final List<PdfOutlineNode>? outlines;
 }
 
 class SidecarService {
@@ -37,10 +42,14 @@ class SidecarService {
       final formValues = raw['formValues'] is Map
           ? Map<String, Object?>.from(raw['formValues'] as Map)
           : <String, Object?>{};
+      final outlines = raw.containsKey('outlines')
+          ? PdfOutlineService.outlinesFromJson(raw['outlines'])
+          : null;
       return SidecarData(
         version: (raw['version'] as num?)?.toInt() ?? 1,
         annotations: annotations,
         formValues: formValues,
+        outlines: outlines,
       );
     } catch (_) {
       return null;
@@ -51,11 +60,13 @@ class SidecarService {
     String pdfPath, {
     required List<PdfAnnotationItem> annotations,
     Map<String, Object?> formValues = const {},
+    List<PdfOutlineNode>? outlines,
   }) async {
     final payload = <String, dynamic>{
       'version': 1,
       'annotations': annotations.map((a) => a.toJson()).toList(),
       'formValues': formValues,
+      if (outlines != null) 'outlines': PdfOutlineService.outlinesToJson(outlines),
     };
     await AppDataService.atomicWriteString(
       sidecarPathFor(pdfPath),

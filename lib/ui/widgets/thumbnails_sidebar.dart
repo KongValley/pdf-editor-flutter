@@ -20,6 +20,7 @@ class ThumbnailsSidebar extends StatefulWidget {
     required this.onWatermarkDialog,
     required this.onMergeDialog,
     required this.onPageContextMenu,
+    this.onCropDialog,
     this.width = WorkspaceLayoutSpec.dockedLeftWidth,
     this.compact = false,
     this.isOverlay = false,
@@ -36,6 +37,7 @@ class ThumbnailsSidebar extends StatefulWidget {
   final VoidCallback onWatermarkDialog;
   final VoidCallback onMergeDialog;
   final void Function(int pageZeroBased, Offset globalPos) onPageContextMenu;
+  final VoidCallback? onCropDialog;
   final double width;
   final bool compact;
   final bool isOverlay;
@@ -345,9 +347,71 @@ class _ThumbnailsSidebarState extends State<ThumbnailsSidebar> {
                                 case 'merge':
                                   widget.onMergeDialog();
                                   break;
+                                case 'crop':
+                                  widget.onCropDialog?.call();
+                                  break;
+                                case 'dup_pages':
+                                  controller.duplicatePages(
+                                      _targetPagesForQuickAction());
+                                  break;
+                                case 'reverse_pages':
+                                  controller.reverseAllPages();
+                                  break;
+                                case 'sel_odd':
+                                  controller.selectOddThumbPages();
+                                  break;
+                                case 'sel_even':
+                                  controller.selectEvenThumbPages();
+                                  break;
                               }
                             },
                             itemBuilder: (_) => [
+                              const PopupMenuItem(
+                                value: 'sel_odd',
+                                height: 34,
+                                child: DesktopMenuItemRow(
+                                  icon: Icons.filter_1_outlined,
+                                  label: '选中全部奇数页',
+                                ),
+                              ),
+                              const PopupMenuItem(
+                                value: 'sel_even',
+                                height: 34,
+                                child: DesktopMenuItemRow(
+                                  icon: Icons.filter_2_outlined,
+                                  label: '选中全部偶数页',
+                                ),
+                              ),
+                              const PopupMenuDivider(height: 9),
+                              if (widget.onCropDialog != null)
+                                PopupMenuItem(
+                                  value: 'crop',
+                                  enabled: !encrypted,
+                                  height: 36,
+                                  child: const DesktopMenuItemRow(
+                                    icon: Icons.crop_rounded,
+                                    label: '裁剪页面边距 / 去白边…',
+                                  ),
+                                ),
+                              PopupMenuItem(
+                                value: 'dup_pages',
+                                enabled: !encrypted,
+                                height: 36,
+                                child: DesktopMenuItemRow(
+                                  icon: Icons.control_point_duplicate_rounded,
+                                  label: '复制页面（$scopeHint）',
+                                ),
+                              ),
+                              PopupMenuItem(
+                                value: 'reverse_pages',
+                                enabled: !encrypted && controller.pageCount >= 2,
+                                height: 36,
+                                child: const DesktopMenuItemRow(
+                                  icon: Icons.swap_vert_rounded,
+                                  label: '全部页面倒序排列',
+                                ),
+                              ),
+                              const PopupMenuDivider(height: 9),
                               const PopupMenuItem(
                                 value: 'extract',
                                 height: 36,

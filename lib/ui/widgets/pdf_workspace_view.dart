@@ -11,9 +11,12 @@ import 'package:uuid/uuid.dart';
 
 import '../../models/annotation_model.dart';
 import '../../rendering/annotation_painter.dart';
+import '../../services/image_to_pdf_service.dart';
+import '../../services/native_bridge.dart';
 import '../../state/editor_controller.dart';
 import '../../utils/page_range.dart';
 import '../dialogs/editor_dialogs.dart' show DialogControllersHost;
+import '../dialogs/signature_stamp_dialogs.dart';
 import '../theme/app_theme.dart';
 import 'desktop_controls.dart';
 import 'pdf_desktop_scrollbar.dart';
@@ -151,6 +154,165 @@ class PdfWorkspaceViewState extends State<PdfWorkspaceView> {
       return d.copyTextSelection();
     }
     return false;
+  }
+
+  Future<String?> getSelectedDocumentText() async {
+    final vc = widget.controller.viewerController;
+    if (!vc.isReady) return null;
+    final d = vc.textSelectionDelegate;
+    if (!d.hasSelectedText) return null;
+    final txt = (await d.getSelectedText()).trim();
+    return txt.isEmpty ? null : txt;
+  }
+
+  Future<bool> annotateSelectedDocumentText(AnnotationKind kind) async {
+    final vc = widget.controller.viewerController;
+    final ctrl = widget.controller;
+    if (!vc.isReady || !ctrl.hasDocument) return false;
+    final d = vc.textSelectionDelegate;
+    if (!d.hasSelectedText) return false;
+    final ranges = await d.getSelectedTextRanges();
+    if (ranges.isEmpty) return false;
+
+    final preset = ctrl.stylePresetForKind(kind);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final created = <PdfAnnotationItem>[];
+    for (final range in ranges) {
+      final pageIndex = range.pageNumber - 1;
+      if (pageIndex < 0 || pageIndex >= ctrl.pageCount) continue;
+      final frags = range.enumerateFragmentBoundingRects().toList();
+      if (frags.isEmpty) continue;
+      for (final f in frags) {
+        final b = f.bounds;
+        final w = (b.right - b.left).abs();
+        final h = (b.top - b.bottom).abs();
+        if (w < 1.0 || h < 1.0) continue;
+        final box = PdfRectBox(
+          math.min<double>(b.left.toDouble(), b.right.toDouble()),
+          math.min<double>(b.bottom.toDouble(), b.top.toDouble()),
+          w.toDouble(),
+          h.toDouble(),
+        );
+        created.add(
+          PdfAnnotationItem(
+            id: const Uuid().v4(),
+            kind: kind,
+            page: pageIndex,
+            bbox: box,
+            color: preset.colorHex,
+            opacity: preset.opacity,
+            thickness: preset.thickness,
+            fontSize: preset.fontSize,
+            fontFamily: preset.fontFamily ?? ctrl.defaultFontFamily,
+            createdAt: now,
+          ),
+        );
+      }
+    }
+    if (created.isEmpty) return false;
+    ctrl.addAnnotationsBatch(created);
+    await d.clearTextSelection();
+    return true;
+  }
+
+  Future<void> addNoteAtSelectedText() async {
+    final vc = widget.controller.viewerController;
+    final ctrl = widget.controller;
+    if (!vc.isReady || !ctrl.hasDocument) return;
+    final d = vc.textSelectionDelegate;
+    if (!d.hasSelectedText) return;
+    final ranges = await d.getSelectedTextRanges();
+    if (ranges.isEmpty) return;
+    final selectedText = (await d.getSelectedText()).trim();
+    final lastRange = ranges.last;
+    final pageIdx = (lastRange.pageNumber - 1).clamp(0, ctrl.pageCount - 1);
+    final sz = ctrl.pageSizes[pageIdx];
+    final b = lastRange.bounds;
+    final nx = (b.right + 6).clamp(0.0, math.max(0.0, sz.w - 22)).toDouble();
+    final ny = b.bottom.clamp(0.0, math.max(0.0, sz.h - 22)).toDouble();
+    final defaults = kToolDefaults[AnnotationKind.note]!;
+    final note = PdfAnnotationItem(
+      id: const Uuid().v4(),
+      kind: AnnotationKind.note,
+      page: pageIdx,
+      bbox: PdfRectBox(nx, ny, 22, 22),
+      color: defaults.colorHex,
+      opacity: defaults.opacity,
+      text: selectedText.length > 200
+          ? '${selectedText.substring(0, 200)}…'
+          : selectedText,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    ctrl.addAnnotation(note);
+    await d.clearTextSelection();
+    ctrl.rightPanelTab = 0;
+    ctrl.refresh();
+  }
+
+  Future<void> _handlePdfLinkTap(PdfLink link) async {
+    final ctrl = widget.controller;
+    if (link.dest != null) {
+      if (ctrl.viewerController.isReady) {
+        await ctrl.viewerController.goToDest(link.dest!);
+      } else {
+        ctrl.jumpToPage(link.dest!.pageNumber);
+      }
+      return;
+    }
+    final uri = link.url;
+    if (uri == null || !mounted) return;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https' && scheme != 'mailto') {
+      ctrl.showToast('出于安全限制，暂不支持直接打开 $scheme 协议链接', isError: true);
+      return;
+    }
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: DesktopDialogHeader(
+          icon: Icons.open_in_new_rounded,
+          title: '打开外部链接',
+          onClose: () => Navigator.of(ctx).pop(false),
+        ),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '确定使用系统默认程序打开以下链接吗？',
+                style: TextStyle(fontSize: AppTypography.body),
+              ),
+              const SizedBox(height: 10),
+              SelectableText(
+                uri.toString(),
+                style: TextStyle(
+                  fontSize: AppTypography.caption,
+                  color: ctx.appColors.accent,
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('打开链接'),
+          ),
+        ],
+      ),
+    );
+    if (confirm == true) {
+      final ok = await NativeBridge.openExternalUrl(uri.toString());
+      if (!ok && mounted) {
+        ctrl.showToast('无法调起外部程序打开该链接', isError: true);
+      }
+    }
   }
 
   void _panByDelta(Offset screenDelta) {
@@ -373,6 +535,13 @@ class PdfWorkspaceViewState extends State<PdfWorkspaceView> {
                         textSelectionParams: PdfTextSelectionParams(
                           enabled: ctrl.tool == EditorTool.select && !_spaceDown,
                         ),
+                        linkHandlerParams:
+                            ctrl.tool == EditorTool.select && !_spaceDown
+                                ? PdfLinkHandlerParams(
+                                    onLinkTap: (link) =>
+                                        unawaited(_handlePdfLinkTap(link)),
+                                  )
+                                : null,
                         pagePaintCallbacks: [
                           ctrl.textSearcher.pageTextMatchPaintCallback,
                         ],
@@ -485,6 +654,8 @@ enum _ActiveGestureMode {
   move,
   resize,
   draw,
+  marquee,
+  eraser,
 }
 
 class _PageAnnotationOverlay extends StatefulWidget {
@@ -532,6 +703,8 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
   final List<PdfPoint> _inkPoints = [];
   PdfAnnotationItem? _drawDraft;
   List<PdfRect> _highlightPreviewCharRects = [];
+  Rect? _marqueeRectScreen;
+  bool _eraserDidMutate = false;
 
   // Double-tap tracking
   int _lastTapMs = 0;
@@ -608,6 +781,24 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
     return keys.contains(LogicalKeyboardKey.shiftLeft) ||
         keys.contains(LogicalKeyboardKey.shiftRight);
   }
+
+  bool _isAltPressed() {
+    final keys = HardwareKeyboard.instance.logicalKeysPressed;
+    return keys.contains(LogicalKeyboardKey.altLeft) ||
+        keys.contains(LogicalKeyboardKey.altRight);
+  }
+
+  bool _isMarkupTool(EditorTool tool) =>
+      tool == EditorTool.highlight ||
+      tool == EditorTool.underline ||
+      tool == EditorTool.strikeout ||
+      tool == EditorTool.squiggly;
+
+  bool _isMarkupKind(AnnotationKind kind) =>
+      kind == AnnotationKind.highlight ||
+      kind == AnnotationKind.underline ||
+      kind == AnnotationKind.strikeout ||
+      kind == AnnotationKind.squiggly;
 
   ResizeHandle _hitTestHandle(
     Offset localPos,
@@ -697,10 +888,15 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
           break;
 
         case AnnotationKind.highlight:
+        case AnnotationKind.underline:
+        case AnnotationKind.strikeout:
+        case AnnotationKind.squiggly:
         case AnnotationKind.text:
         case AnnotationKind.note:
         case AnnotationKind.stamp:
+        case AnnotationKind.signature:
         case AnnotationKind.image:
+        case AnnotationKind.redact:
           final r = transform.pdfRectToScreen(ann.effectiveBounds);
           if (r.inflate(margin * 0.6).contains(localPos)) {
             return ann;
@@ -714,6 +910,7 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
   bool _shouldInterceptPoint(Offset localPos) {
     final ctrl = widget.controller;
     if (ctrl.tool != EditorTool.select) return true;
+    if (_isAltPressed()) return true;
     final transform = _buildTransform();
     final pageAnnots = _pageAnnotations();
     if (_hitTestHandle(localPos, transform, pageAnnots) != ResizeHandle.none) {
@@ -759,7 +956,9 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
         SystemMouseCursors.resizeUpDown,
       ResizeHandle.middleLeft || ResizeHandle.middleRight =>
         SystemMouseCursors.resizeLeftRight,
-      ResizeHandle.endpointFrom || ResizeHandle.endpointTo =>
+      ResizeHandle.endpointFrom ||
+      ResizeHandle.endpointTo ||
+      ResizeHandle.rotateHandle =>
         SystemMouseCursors.grab,
       ResizeHandle.none => SystemMouseCursors.move,
     };
@@ -878,6 +1077,16 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
         }
       }
 
+      if (_isAltPressed()) {
+        setState(() {
+          _mode = _ActiveGestureMode.marquee;
+          _downLocal = localPos;
+          _downPdf = transform.screenToPdf(localPos);
+          _marqueeRectScreen = Rect.fromPoints(localPos, localPos);
+        });
+        return;
+      }
+
       final hit = _hitTestAnnotation(localPos, transform, pageAnnots);
       if (hit != null) {
         final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -931,8 +1140,19 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
     _downLocal = localPos;
     _downPdf = startPdf;
 
-    if (ctrl.tool == EditorTool.highlight) {
+    if (_isMarkupTool(ctrl.tool)) {
       _ensurePageTextLoaded();
+    }
+
+    if (ctrl.tool == EditorTool.eraser) {
+      ctrl.beginAnnotBatch();
+      _eraserDidMutate = ctrl.eraseInkAtPoint(
+        widget.page.pageNumber - 1,
+        startPdf,
+        math.max(8.0, 10.0 / transform.scale),
+      );
+      setState(() => _mode = _ActiveGestureMode.eraser);
+      return;
     }
 
     if (ctrl.tool == EditorTool.ink) {
@@ -950,8 +1170,10 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
       return;
     }
 
-    if (ctrl.tool == EditorTool.note || ctrl.tool == EditorTool.image) {
-      // Action on pointer up click
+    if (ctrl.tool == EditorTool.note ||
+        ctrl.tool == EditorTool.image ||
+        ctrl.tool == EditorTool.signature) {
+      // Action on pointer up click / drag box
       setState(() => _mode = _ActiveGestureMode.draw);
       return;
     }
@@ -968,6 +1190,23 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
     final localPos = event.localPosition;
     final transform = _buildTransform();
     final curPdf = _clampPdfPoint(transform.screenToPdf(localPos), transform);
+
+    if (_mode == _ActiveGestureMode.marquee && _downLocal != null) {
+      setState(() {
+        _marqueeRectScreen = Rect.fromPoints(_downLocal!, localPos);
+      });
+      return;
+    }
+
+    if (_mode == _ActiveGestureMode.eraser) {
+      final hit = widget.controller.eraseInkAtPoint(
+        widget.page.pageNumber - 1,
+        curPdf,
+        math.max(8.0, 10.0 / transform.scale),
+      );
+      if (hit) _eraserDidMutate = true;
+      return;
+    }
 
     if (_mode == _ActiveGestureMode.move && _downLocal != null) {
       setState(() {
@@ -1008,11 +1247,13 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
         return;
       }
 
-      if (ctrl.tool == EditorTool.note || ctrl.tool == EditorTool.image) {
+      if (ctrl.tool == EditorTool.note ||
+          ctrl.tool == EditorTool.image ||
+          ctrl.tool == EditorTool.signature) {
         return;
       }
 
-      if (ctrl.tool == EditorTool.highlight && _cachedPageText != null) {
+      if (_isMarkupTool(ctrl.tool) && _cachedPageText != null) {
         _updateHighlightPreview(_downPdf!, curPdf);
       }
 
@@ -1030,6 +1271,41 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
     final downPdf = _downPdf;
     final transform = _buildTransform();
     final ctrl = widget.controller;
+
+    if (mode == _ActiveGestureMode.marquee && downPos != null) {
+      final rect = Rect.fromPoints(downPos, curPos);
+      if (rect.width >= 4 || rect.height >= 4) {
+        final pdfA = transform.screenToPdf(rect.topLeft);
+        final pdfB = transform.screenToPdf(rect.bottomRight);
+        final mBox = PdfRectBox.fromPoints([pdfA, pdfB]);
+        final pageIdx = widget.page.pageNumber - 1;
+        final matchedIds = [
+          for (final a in ctrl.annotations)
+            if (a.page == pageIdx &&
+                a.effectiveBounds.x <= mBox.right &&
+                a.effectiveBounds.right >= mBox.x &&
+                a.effectiveBounds.y <= mBox.top &&
+                a.effectiveBounds.top >= mBox.y)
+              a.id,
+        ];
+        if (!_isShiftPressed()) ctrl.selectedIds.clear();
+        ctrl.selectedIds.addAll(matchedIds);
+        ctrl.refresh();
+      }
+      _resetGestureState();
+      return;
+    }
+
+    if (mode == _ActiveGestureMode.eraser) {
+      if (_eraserDidMutate) {
+        ctrl.commitAnnotBatch();
+      } else {
+        ctrl.discardAnnotBatch();
+      }
+      _eraserDidMutate = false;
+      _resetGestureState();
+      return;
+    }
 
     if (mode == _ActiveGestureMode.move && downPos != null && downPdf != null) {
       final movedScreen = (curPos - downPos).distance;
@@ -1081,6 +1357,8 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
       _inkPoints.clear();
       _drawDraft = null;
       _highlightPreviewCharRects = [];
+      _marqueeRectScreen = null;
+      _eraserDidMutate = false;
     });
   }
 
@@ -1109,24 +1387,7 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
       clampedDy = t.rawHeightPt - bounds.top;
     }
 
-    return ann.copyWith(
-      bbox: PdfRectBox(
-        ann.bbox.x + clampedDx,
-        ann.bbox.y + clampedDy,
-        ann.bbox.w,
-        ann.bbox.h,
-      ),
-      from: ann.from == null
-          ? null
-          : PdfPoint(ann.from!.x + clampedDx, ann.from!.y + clampedDy),
-      to: ann.to == null
-          ? null
-          : PdfPoint(ann.to!.x + clampedDx, ann.to!.y + clampedDy),
-      points: [
-        for (final pt in ann.points)
-          PdfPoint(pt.x + clampedDx, pt.y + clampedDy),
-      ],
-    );
+    return ann.translate(clampedDx, clampedDy);
   }
 
   PdfAnnotationItem _computeResizedAnnotation({
@@ -1136,6 +1397,26 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
     required PdfPoint curPdf,
     required PdfScreenTransform transform,
   }) {
+    if (handle == ResizeHandle.rotateHandle) {
+      final centerScreen = transform.pdfRectToScreen(orig.effectiveBounds).center;
+      final downScreen = transform.pdfToScreen(downPdf);
+      final curScreen = transform.pdfToScreen(curPdf);
+      final baseAngle = math.atan2(
+        downScreen.dy - centerScreen.dy,
+        downScreen.dx - centerScreen.dx,
+      );
+      final curAngle = math.atan2(
+        curScreen.dy - centerScreen.dy,
+        curScreen.dx - centerScreen.dx,
+      );
+      final deltaDeg = ((curAngle - baseAngle) * 180.0 / math.pi).round();
+      var nextRot = ((orig.rotate - deltaDeg) % 360 + 360) % 360;
+      if (_isShiftPressed()) {
+        nextRot = ((nextRot / 15.0).round() * 15) % 360;
+      }
+      return orig.copyWith(rotate: nextRot);
+    }
+
     if (orig.kind == AnnotationKind.arrow || orig.kind == AnnotationKind.measure) {
       final pFrom = orig.from ?? PdfPoint(orig.bbox.x, orig.bbox.y);
       final pTo = orig.to ?? PdfPoint(orig.bbox.right, orig.bbox.top);
@@ -1266,6 +1547,23 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
       return orig.copyWith(bbox: newBox, points: scaledPts);
     }
 
+    if (orig.kind == AnnotationKind.signature && orig.strokeGroups.isNotEmpty) {
+      final oldBox = orig.effectiveBounds;
+      final oldW = math.max(oldBox.w, 1.0);
+      final oldH = math.max(oldBox.h, 1.0);
+      final scaledGroups = [
+        for (final g in orig.strokeGroups)
+          [
+            for (final pt in g)
+              PdfPoint(
+                newBox.x + ((pt.x - oldBox.x) / oldW) * newBox.w,
+                newBox.y + ((pt.y - oldBox.y) / oldH) * newBox.h,
+              ),
+          ],
+      ];
+      return orig.copyWith(bbox: newBox, strokeGroups: scaledGroups);
+    }
+
     return orig.copyWith(bbox: newBox);
   }
 
@@ -1287,33 +1585,47 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
     required AnnotationKind kind,
     required PdfRectBox bbox,
     List<PdfPoint> points = const [],
+    List<List<PdfPoint>> strokeGroups = const [],
     PdfPoint? from,
     PdfPoint? to,
     String text = '',
     String? stampKey,
+    String? stampShape,
     String? label,
     String? colorOverride,
+    String? fontFamilyOverride,
     int rotate = 0,
   }) {
-    final defaults = kToolDefaults[kind]!;
+    final ctrl = widget.controller;
+    final preset = ctrl.stylePresetForKind(kind);
     return PdfAnnotationItem(
       id: _uuid.v4(),
       kind: kind,
       page: widget.page.pageNumber - 1,
       bbox: bbox,
-      color: colorOverride ?? defaults.colorHex,
-      opacity: defaults.opacity,
+      color: colorOverride ?? preset.colorHex,
+      opacity: preset.opacity,
       createdAt: DateTime.now().millisecondsSinceEpoch,
-      thickness: defaults.thickness,
+      thickness: preset.thickness,
       points: points,
+      strokeGroups: strokeGroups,
       from: from,
       to: to,
+      unit: ctrl.measureUnit,
+      measureScaleRatio: ctrl.measureScaleRatio,
       text: text,
-      fontSize: defaults.fontSize,
-      fontFamily: widget.controller.defaultFontFamily,
+      fontSize: preset.fontSize,
+      fontFamily: fontFamilyOverride ?? preset.fontFamily ?? ctrl.defaultFontFamily,
+      bold: preset.bold,
+      italic: preset.italic,
+      textAlign: preset.textAlign,
+      fillColor: preset.fillColorHex,
+      borderColor: preset.borderColorHex,
+      borderWidth: preset.borderWidth,
       rotate: rotate,
-      stampKey: stampKey ?? widget.controller.stampPreset.key,
-      label: label ?? widget.controller.stampPreset.label,
+      stampKey: stampKey ?? ctrl.stampPreset.key,
+      stampShape: stampShape ?? 'box',
+      label: label ?? ctrl.stampPreset.label,
     );
   }
 
@@ -1322,7 +1634,8 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
     PdfPoint b,
     PdfScreenTransform t,
   ) {
-    final kind = widget.controller.tool.annotationKind;
+    final ctrl = widget.controller;
+    final kind = ctrl.tool.annotationKind;
     if (kind == null) return null;
 
     if (kind == AnnotationKind.arrow || kind == AnnotationKind.measure) {
@@ -1336,7 +1649,24 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
     }
 
     if (kind == AnnotationKind.stamp) {
-      final preset = widget.controller.stampPreset;
+      final custom = ctrl.activeCustomStampId == null
+          ? null
+          : ctrl.appSettings.customStamps
+              .where((s) => s.id == ctrl.activeCustomStampId)
+              .firstOrNull;
+      if (custom != null) {
+        return _createDraftAnnotation(
+          kind: AnnotationKind.stamp,
+          bbox: PdfRectBox.fromPoints([a, b]),
+          stampKey: 'custom:${custom.id}',
+          stampShape: custom.shape,
+          label: custom.label,
+          colorOverride: custom.colorHex,
+          fontFamilyOverride: custom.fontFamily,
+          rotate: t.viewRotationDeg % 360,
+        );
+      }
+      final preset = ctrl.stampPreset;
       final colorHex =
           '#${(preset.colorValue & 0xFFFFFF).toRadixString(16).padLeft(6, '0')}';
       return _createDraftAnnotation(
@@ -1349,11 +1679,10 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
       );
     }
 
-    if (kind == AnnotationKind.highlight &&
-        _highlightPreviewCharRects.isNotEmpty) {
+    if (_isMarkupKind(kind) && _highlightPreviewCharRects.isNotEmpty) {
       final merged = _highlightPreviewCharRects.reduce((x, y) => x.merge(y));
       return _createDraftAnnotation(
-        kind: AnnotationKind.highlight,
+        kind: kind,
         bbox: PdfRectBox(merged.left, merged.bottom, merged.width, merged.height),
       );
     }
@@ -1457,6 +1786,9 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
         break;
 
       case AnnotationKind.highlight:
+      case AnnotationKind.underline:
+      case AnnotationKind.strikeout:
+      case AnnotationKind.squiggly:
         if (_highlightPreviewCharRects.isEmpty && _cachedPageText != null) {
           _updateHighlightPreview(a, b);
         }
@@ -1465,19 +1797,13 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
               _groupCharRectsIntoLines(_highlightPreviewCharRects, t);
           if (lineBoxes.length == 1) {
             ctrl.addAnnotation(
-              _createDraftAnnotation(
-                kind: AnnotationKind.highlight,
-                bbox: lineBoxes.first,
-              ),
+              _createDraftAnnotation(kind: kind, bbox: lineBoxes.first),
             );
           } else {
             ctrl.beginAnnotBatch();
             for (final box in lineBoxes) {
               ctrl.addAnnotation(
-                _createDraftAnnotation(
-                  kind: AnnotationKind.highlight,
-                  bbox: box,
-                ),
+                _createDraftAnnotation(kind: kind, bbox: box),
                 selectAfter: box == lineBoxes.last,
                 recordHistory: false,
               );
@@ -1487,9 +1813,7 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
         } else {
           final box = PdfRectBox.fromPoints([a, b]);
           if (box.w >= 6 && box.h >= 4) {
-            ctrl.addAnnotation(
-              _createDraftAnnotation(kind: AnnotationKind.highlight, bbox: box),
-            );
+            ctrl.addAnnotation(_createDraftAnnotation(kind: kind, bbox: box));
           }
         }
         break;
@@ -1564,8 +1888,13 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
         break;
 
       case AnnotationKind.stamp:
+        final custom = ctrl.activeCustomStampId == null
+            ? null
+            : ctrl.appSettings.customStamps
+                .where((s) => s.id == ctrl.activeCustomStampId)
+                .firstOrNull;
         final preset = ctrl.stampPreset;
-        final colorHex =
+        final colorHex = custom?.colorHex ??
             '#${(preset.colorValue & 0xFFFFFF).toRadixString(16).padLeft(6, '0')}';
         var box = PdfRectBox.fromPoints([a, b]);
         final rotSteps = ((t.viewRotationDeg ~/ 90) % 4 + 4) % 4;
@@ -1581,16 +1910,34 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
           _createDraftAnnotation(
             kind: AnnotationKind.stamp,
             bbox: box,
-            stampKey: preset.key,
-            label: preset.label,
+            stampKey: custom != null ? 'custom:${custom.id}' : preset.key,
+            stampShape: custom?.shape ?? 'box',
+            label: custom?.label ?? preset.label,
             colorOverride: colorHex,
+            fontFamilyOverride: custom?.fontFamily,
             rotate: t.viewRotationDeg % 360,
           ),
         );
         break;
 
+      case AnnotationKind.signature:
+        unawaited(_placeOrCreateSignature(a, b, t));
+        break;
+
       case AnnotationKind.image:
         unawaited(_pickAndInsertImage(a, t));
+        break;
+
+      case AnnotationKind.redact:
+        var box = PdfRectBox.fromPoints([a, b]);
+        if (box.w < 4 || box.h < 4) {
+          box = _centeredBox(a, 96, 20, t);
+        }
+        if (box.w >= 4 && box.h >= 4) {
+          ctrl.addAnnotation(
+            _createDraftAnnotation(kind: AnnotationKind.redact, bbox: box),
+          );
+        }
         break;
     }
   }
@@ -1611,6 +1958,78 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
     );
   }
 
+  Future<void> _placeOrCreateSignature(
+    PdfPoint a,
+    PdfPoint b,
+    PdfScreenTransform t,
+  ) async {
+    final ctrl = widget.controller;
+    var sig = ctrl.activeSignaturePreset;
+    if (sig == null) {
+      if (!mounted) return;
+      sig = await showSignaturePadDialog(context, ctrl);
+      if (sig == null || !mounted) return;
+    }
+
+    var box = PdfRectBox.fromPoints([a, b]);
+    final aspect = sig.aspectRatio.clamp(0.3, 8.0);
+    if (box.w < 16 || box.h < 12) {
+      const defW = 136.0;
+      final defH = (defW / aspect).clamp(24.0, 120.0);
+      box = _centeredBox(a, defW, defH, t);
+    }
+
+    if (sig.imagePath != null && sig.imagePath!.isNotEmpty) {
+      final imported = await ctrl.importImageFile(sig.imagePath!);
+      if (imported == null) {
+        ctrl.showToast('无法加载该签名图片：${sig.name}', isError: true);
+        return;
+      }
+      ctrl.addAnnotation(
+        PdfAnnotationItem(
+          id: _uuid.v4(),
+          kind: AnnotationKind.image,
+          page: widget.page.pageNumber - 1,
+          bbox: box,
+          color: sig.colorHex,
+          opacity: 1.0,
+          rotate: t.viewRotationDeg % 360,
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+          imgId: imported.imgId,
+          refPath: sig.imagePath!,
+        ),
+      );
+      return;
+    }
+
+    if (sig.strokes.isEmpty) return;
+    final pdfGroups = <List<PdfPoint>>[
+      for (final g in sig.strokes)
+        if (g.length >= 2)
+          [
+            for (final pt in g)
+              PdfPoint(box.x + pt.x * box.w, box.y + pt.y * box.h),
+          ],
+    ];
+    if (pdfGroups.isEmpty) return;
+
+    ctrl.addAnnotation(
+      PdfAnnotationItem(
+        id: _uuid.v4(),
+        kind: AnnotationKind.signature,
+        page: widget.page.pageNumber - 1,
+        bbox: box,
+        color: sig.colorHex,
+        opacity: 1.0,
+        thickness: sig.thickness,
+        label: sig.name,
+        rotate: t.viewRotationDeg % 360,
+        strokeGroups: pdfGroups,
+        createdAt: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
+
   Future<void> _pickAndInsertImage(
     PdfPoint anchor,
     PdfScreenTransform t,
@@ -1618,7 +2037,7 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
     final picked = await FilePicker.pickFile(
       dialogTitle: '选择插入的图片',
       type: FileType.custom,
-      allowedExtensions: const ['png', 'jpg', 'jpeg'],
+      allowedExtensions: ImageToPdfService.supportedExtensions,
     );
     final path = picked?.path;
     if (path == null) return;
@@ -1797,7 +2216,9 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
             decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.92),
+              color: target.fillColor != null
+                  ? hexToColor(target.fillColor!, opacity: 0.96)
+                  : Colors.white.withValues(alpha: 0.92),
               border: Border.all(color: const Color(0xFF2563EB), width: 1.5),
               borderRadius: BorderRadius.circular(3),
             ),
@@ -1806,10 +2227,17 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
               focusNode: _inlineFocus,
               maxLines: null,
               keyboardType: TextInputType.multiline,
+              textAlign: switch (target.textAlign) {
+                'center' => TextAlign.center,
+                'right' => TextAlign.right,
+                _ => TextAlign.left,
+              },
               style: TextStyle(
                 color: hexToColor(target.color, opacity: target.opacity),
                 fontSize: target.fontSize * transform.scale,
                 fontFamily: fontFamily,
+                fontWeight: target.bold ? FontWeight.w700 : FontWeight.w400,
+                fontStyle: target.italic ? FontStyle.italic : FontStyle.normal,
                 height: 1.2,
               ),
               decoration: const InputDecoration(
@@ -1871,6 +2299,7 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
                       moveOffsetScreen: _moveDeltaScreen,
                       draftAnnotation: draft,
                       editingAnnotationId: editingId,
+                      marqueeRectScreen: _marqueeRectScreen,
                     ),
                   ),
                 ),

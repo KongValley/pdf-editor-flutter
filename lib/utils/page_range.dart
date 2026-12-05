@@ -57,6 +57,56 @@ double pointsToMm(double points) {
   return ((points * 25.4 / 72.0) * 10.0).roundToDouble() / 10.0;
 }
 
+const List<String> kMeasureUnits = ['mm', 'cm', 'm', 'pt', 'in', 'px'];
+
+/// 根据测量单位与比例尺（图上真实物理尺寸相对比例，默认 1.0 表示 1:1 实际尺寸）计算数值
+double convertPdfPointsToUnit(
+  double points, {
+  String unit = 'mm',
+  double scaleRatio = 1.0,
+}) {
+  final factor = scaleRatio <= 0 ? 1.0 : scaleRatio;
+  final raw = switch (unit) {
+    'cm' => points * 2.54 / 72.0,
+    'm' => points * 0.0254 / 72.0,
+    'in' => points / 72.0,
+    'pt' => points,
+    'px' => points * 96.0 / 72.0,
+    _ => points * 25.4 / 72.0, // mm
+  };
+  return raw * factor;
+}
+
+String formatMeasurementDistance(
+  double points, {
+  String unit = 'mm',
+  double scaleRatio = 1.0,
+}) {
+  final val = convertPdfPointsToUnit(
+    points,
+    unit: unit,
+    scaleRatio: scaleRatio,
+  );
+  final decimals = switch (unit) {
+    'm' => val < 10 ? 3 : 2,
+    'cm' || 'in' => 2,
+    'pt' || 'px' => 0,
+    _ => 1,
+  };
+  return '${val.toStringAsFixed(decimals)} $unit';
+}
+
+double computeScaleRatioFromKnownDistance({
+  required double pdfPoints,
+  required double actualValue,
+  required String unit,
+}) {
+  if (pdfPoints <= 1e-4 || actualValue <= 0) return 1.0;
+  final unscaled = convertPdfPointsToUnit(pdfPoints, unit: unit, scaleRatio: 1.0);
+  if (unscaled <= 1e-6) return 1.0;
+  return (actualValue / unscaled).clamp(0.0001, 100000.0);
+}
+
 /// 颜色转换
 Color hexToColor(String hex, {double opacity = 1.0}) {
   var clean = hex.replaceAll('#', '').trim();
@@ -246,10 +296,16 @@ List<PdfPoint> watermarkPlacements({
   required double textWidth,
   required double textHeight,
   required bool tile,
+  double? spacingX,
+  double? spacingY,
 }) {
   if (!tile) return [PdfPoint(pageWidth / 2, pageHeight / 2)];
-  final gapX = textWidth + 40;
-  final gapY = textHeight + 40;
+  final gapX = (spacingX != null && spacingX > 40)
+      ? spacingX
+      : (textWidth + 40);
+  final gapY = (spacingY != null && spacingY > 30)
+      ? spacingY
+      : (textHeight + 40);
   final cols = math.max(1, (pageWidth / gapX).ceil());
   final rows = math.max(1, (pageHeight / gapY).ceil());
   final stepX = pageWidth / cols;

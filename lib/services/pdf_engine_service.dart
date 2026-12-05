@@ -18,6 +18,13 @@ import 'system_fonts_service.dart';
 
 typedef _NativeFileWriteCallable = NativeCallable<
     Int Function(Pointer<pdfium.FPDF_FILEWRITE>, Pointer<Void>, UnsignedLong)>;
+typedef _NativeFileGetBlockCallable = NativeCallable<
+    Int Function(
+      Pointer<Void>,
+      UnsignedLong,
+      Pointer<UnsignedChar>,
+      UnsignedLong,
+    )>;
 
 class PdfInspectResult {
   const PdfInspectResult({
@@ -28,6 +35,8 @@ class PdfInspectResult {
     this.pageSizes = const [],
     this.pageRotations = const [],
     this.annotations = const [],
+    this.permissions = -1,
+    this.securityRevision = -1,
   });
 
   final bool ok;
@@ -37,6 +46,8 @@ class PdfInspectResult {
   final List<({double w, double h})> pageSizes;
   final List<int> pageRotations;
   final List<PdfAnnotationItem> annotations;
+  final int permissions;
+  final int securityRevision;
 }
 
 class PdfOpSaveResult {
@@ -53,10 +64,46 @@ class PdfOpSaveResult {
   final int pageCount;
 }
 
+class PdfRedactResult {
+  const PdfRedactResult({
+    required this.ok,
+    this.redactedPages = 0,
+    this.vectorPages = 0,
+    this.rasterFallbackPages = 0,
+    this.removedObjects = 0,
+    this.error,
+  });
+
+  final bool ok;
+  final int redactedPages;
+  final int vectorPages;
+  final int rasterFallbackPages;
+  final int removedObjects;
+  final String? error;
+}
+
+class PdfCompressResult {
+  const PdfCompressResult({
+    required this.ok,
+    this.originalBytes = 0,
+    this.compressedBytes = 0,
+    this.imagesOptimized = 0,
+    this.error,
+  });
+
+  final bool ok;
+  final int originalBytes;
+  final int compressedBytes;
+  final int imagesOptimized;
+  final String? error;
+}
+
 class SplitTaskInput {
   const SplitTaskInput({
     required this.path,
     required this.chunks,
+    this.chunkLabels,
+    this.fileNameTemplate,
     this.password,
     this.annotations,
     this.isCurrentDoc = false,
@@ -65,6 +112,8 @@ class SplitTaskInput {
 
   final String path;
   final List<List<int>> chunks; // each chunk is list of 0-based pages
+  final List<String?>? chunkLabels;
+  final String? fileNameTemplate;
   final String? password;
   final List<PdfAnnotationItem>? annotations;
   final bool isCurrentDoc;
@@ -164,12 +213,16 @@ class PdfEngineService {
             fp.FPDF_ClosePage(page);
           }
         }
+        final permissions = fp.FPDF_GetDocPermissions(doc);
+        final securityRevision = fp.FPDF_GetSecurityHandlerRevision(doc);
         return PdfInspectResult(
           ok: true,
           pageCount: count,
           pageSizes: sizes,
           pageRotations: rotations,
           annotations: annots,
+          permissions: permissions,
+          securityRevision: securityRevision,
         );
       } finally {
         fp.FPDF_CloseDocument(doc);
@@ -678,11 +731,16 @@ class PdfEngineService {
       case AnnotationKind.ellipse:
         return math.max(3.0, ann.thickness);
       case AnnotationKind.stamp:
+      case AnnotationKind.signature:
         return math.max(4.0, ann.thickness * 1.5);
       case AnnotationKind.highlight:
+      case AnnotationKind.underline:
+      case AnnotationKind.strikeout:
+      case AnnotationKind.squiggly:
       case AnnotationKind.text:
       case AnnotationKind.note:
       case AnnotationKind.image:
+      case AnnotationKind.redact:
         return 3.0;
     }
   }
@@ -724,16 +782,21 @@ class PdfEngineService {
 
     final subtype = switch (ann.kind) {
       AnnotationKind.highlight => pdfium.FPDF_ANNOT_HIGHLIGHT,
+      AnnotationKind.underline => pdfium.FPDF_ANNOT_UNDERLINE,
+      AnnotationKind.strikeout => pdfium.FPDF_ANNOT_STRIKEOUT,
+      AnnotationKind.squiggly => pdfium.FPDF_ANNOT_SQUIGGLY,
       AnnotationKind.rect => pdfium.FPDF_ANNOT_SQUARE,
+      AnnotationKind.redact => pdfium.FPDF_ANNOT_SQUARE,
       AnnotationKind.ellipse => pdfium.FPDF_ANNOT_CIRCLE,
       AnnotationKind.ink => pdfium.FPDF_ANNOT_INK,
       AnnotationKind.note => pdfium.FPDF_ANNOT_TEXT,
-      // arrow / measure / text / stamp / image 用 STAMP 承载矢量/文字/图片外观对象，
+      // arrow / measure / text / stamp / signature / image 用 STAMP 承载矢量/文字/图片外观对象，
       // 确保所有 PDF 阅读器 100% 一致渲染，且通过 PdEditorData 完整还原语义。
       AnnotationKind.arrow ||
       AnnotationKind.measure ||
       AnnotationKind.text ||
       AnnotationKind.stamp ||
+      AnnotationKind.signature ||
       AnnotationKind.image =>
         pdfium.FPDF_ANNOT_STAMP,
     };
@@ -774,6 +837,9 @@ class PdfEngineService {
 
       switch (ann.kind) {
         case AnnotationKind.highlight:
+        case AnnotationKind.underline:
+        case AnnotationKind.strikeout:
+        case AnnotationKind.squiggly:
           fp.FPDFAnnot_SetColor(
             annot,
             pdfium.FPDFANNOT_COLORTYPE.FPDFANNOT_COLORTYPE_Color,
@@ -782,6 +848,9 @@ class PdfEngineService {
             b,
             a,
           );
+          if (ann.kind != AnnotationKind.highlight) {
+            fp.FPDFAnnot_SetBorder(annot, 0, 0, ann.thickness);
+          }
           final qp = arena<pdfium.FS_QUADPOINTSF>();
           qp.ref.x1 = bbLeft + ann.bbox.x;
           qp.ref.y1 = bbBottom + ann.bbox.top;
@@ -805,6 +874,26 @@ class PdfEngineService {
             a,
           );
           fp.FPDFAnnot_SetBorder(annot, 0, 0, ann.thickness);
+          break;
+
+        case AnnotationKind.redact:
+          fp.FPDFAnnot_SetColor(
+            annot,
+            pdfium.FPDFANNOT_COLORTYPE.FPDFANNOT_COLORTYPE_InteriorColor,
+            r,
+            g,
+            b,
+            a,
+          );
+          fp.FPDFAnnot_SetColor(
+            annot,
+            pdfium.FPDFANNOT_COLORTYPE.FPDFANNOT_COLORTYPE_Color,
+            224,
+            49,
+            49,
+            255,
+          );
+          fp.FPDFAnnot_SetBorder(annot, 0, 0, 1.5);
           break;
 
         case AnnotationKind.ink:
@@ -933,7 +1022,11 @@ class PdfEngineService {
               fp.FPDFPageObj_Destroy(line);
             }
           }
-          final labelText = '${pointsToMm(lineLen).toStringAsFixed(1)} mm';
+          final labelText = formatMeasurementDistance(
+            lineLen,
+            unit: ann.unit,
+            scaleRatio: ann.measureScaleRatio,
+          );
           final mFont = resolveFont(null, labelText);
           if (mFont != null) {
             final textObj = fp.FPDFPageObj_CreateTextObj(doc, mFont, 10.0);
@@ -985,6 +1078,54 @@ class PdfEngineService {
             'Contents'.toNativeUtf8(allocator: arena).cast<Char>(),
             _toUtf16Ptr(ann.text, arena).cast<pdfium.FPDF_WCHAR>(),
           );
+          if ((ann.fillColor != null && ann.fillColor!.isNotEmpty) ||
+              (ann.borderColor != null && ann.borderWidth > 0)) {
+            final bgObj = fp.FPDFPageObj_CreateNewRect(
+              bbLeft + ann.bbox.x,
+              bbBottom + ann.bbox.y,
+              ann.bbox.w,
+              ann.bbox.h,
+            );
+            if (bgObj != nullptr) {
+              final hasFill =
+                  ann.fillColor != null && ann.fillColor!.isNotEmpty;
+              final hasStroke =
+                  ann.borderColor != null &&
+                  ann.borderColor!.isNotEmpty &&
+                  ann.borderWidth > 0;
+              if (hasFill) {
+                final fc = hexToColor(ann.fillColor!, opacity: ann.opacity);
+                fp.FPDFPageObj_SetFillColor(
+                  bgObj,
+                  (fc.r * 255).round().clamp(0, 255),
+                  (fc.g * 255).round().clamp(0, 255),
+                  (fc.b * 255).round().clamp(0, 255),
+                  a,
+                );
+              }
+              if (hasStroke) {
+                final sc = hexToColor(ann.borderColor!, opacity: ann.opacity);
+                fp.FPDFPageObj_SetStrokeColor(
+                  bgObj,
+                  (sc.r * 255).round().clamp(0, 255),
+                  (sc.g * 255).round().clamp(0, 255),
+                  (sc.b * 255).round().clamp(0, 255),
+                  a,
+                );
+                fp.FPDFPageObj_SetStrokeWidth(bgObj, ann.borderWidth);
+              }
+              fp.FPDFPath_SetDrawMode(
+                bgObj,
+                hasFill
+                    ? pdfium.FPDF_FILLMODE_WINDING
+                    : pdfium.FPDF_FILLMODE_NONE,
+                hasStroke ? 1 : 0,
+              );
+              if (fp.FPDFAnnot_AppendObject(annot, bgObj) == 0) {
+                fp.FPDFPageObj_Destroy(bgObj);
+              }
+            }
+          }
           if (ann.text.trim().isNotEmpty) {
             final tFont = resolveFont(ann.fontFamily, ann.text);
             if (tFont != null) {
@@ -1012,19 +1153,26 @@ class PdfEngineService {
                 }
               }
 
+              final usableRun = math.max(frame.run - 4.0, 8.0);
               final lines = wrapText(
                 ann.text,
-                math.max(frame.run, 8),
+                usableRun,
                 measureWidth,
               );
               final lineHeight = ann.fontSize * 1.2;
               for (var li = 0; li < lines.length; li++) {
                 final lineStr = lines[li];
                 if (lineStr.isEmpty) continue;
+                final lw = measureWidth(lineStr);
+                final alignShift = switch (ann.textAlign) {
+                  'center' => math.max(0.0, (frame.run - lw) / 2.0),
+                  'right' => math.max(0.0, frame.run - lw - 2.0),
+                  _ => 2.0,
+                };
                 final baseline = textLocalToPdf(
                   ann.bbox,
                   ann.rotate,
-                  0,
+                  alignShift,
                   ann.fontSize + li * lineHeight,
                 );
                 final textObj =
@@ -1076,6 +1224,24 @@ class PdfEngineService {
             );
             if (fp.FPDFAnnot_AppendObject(annot, borderRect) == 0) {
               fp.FPDFPageObj_Destroy(borderRect);
+            }
+          }
+          if (ann.stampShape == 'doubleBox' &&
+              ann.bbox.w > 12 &&
+              ann.bbox.h > 12) {
+            final innerRect = fp.FPDFPageObj_CreateNewRect(
+              bbLeft + ann.bbox.x + 3.0,
+              bbBottom + ann.bbox.y + 3.0,
+              ann.bbox.w - 6.0,
+              ann.bbox.h - 6.0,
+            );
+            if (innerRect != nullptr) {
+              fp.FPDFPageObj_SetStrokeColor(innerRect, r, g, b, a);
+              fp.FPDFPageObj_SetStrokeWidth(innerRect, 1.0);
+              fp.FPDFPath_SetDrawMode(innerRect, pdfium.FPDF_FILLMODE_NONE, 1);
+              if (fp.FPDFAnnot_AppendObject(annot, innerRect) == 0) {
+                fp.FPDFPageObj_Destroy(innerRect);
+              }
             }
           }
           if (ann.label.trim().isNotEmpty) {
@@ -1134,6 +1300,32 @@ class PdfEngineService {
                 if (fp.FPDFAnnot_AppendObject(annot, textObj) == 0) {
                   fp.FPDFPageObj_Destroy(textObj);
                 }
+              }
+            }
+          }
+          break;
+
+        case AnnotationKind.signature:
+          for (final stroke in ann.strokeGroups) {
+            if (stroke.length < 2) continue;
+            final pathObj = fp.FPDFPageObj_CreateNewPath(
+              bbLeft + stroke.first.x,
+              bbBottom + stroke.first.y,
+            );
+            if (pathObj != nullptr) {
+              for (var i = 1; i < stroke.length; i++) {
+                fp.FPDFPath_LineTo(
+                  pathObj,
+                  bbLeft + stroke[i].x,
+                  bbBottom + stroke[i].y,
+                );
+              }
+              fp.FPDFPageObj_SetStrokeColor(pathObj, r, g, b, a);
+              fp.FPDFPageObj_SetStrokeWidth(pathObj, ann.thickness);
+              fp.FPDFPageObj_SetLineCap(pathObj, pdfium.FPDF_LINECAP_ROUND);
+              fp.FPDFPath_SetDrawMode(pathObj, pdfium.FPDF_FILLMODE_NONE, 1);
+              if (fp.FPDFAnnot_AppendObject(annot, pathObj) == 0) {
+                fp.FPDFPageObj_Destroy(pathObj);
               }
             }
           }
@@ -2144,10 +2336,14 @@ class PdfEngineService {
     required double rotationDeg,
     required bool tile,
     required String colorHex,
+    Uint8List? imageBytes,
+    double imageScale = 0.25,
+    double? spacingX,
+    double? spacingY,
     String? password,
   }) async {
     Uint8List? cjkBytes;
-    if (RegExp(r'[^\x00-\x7F]').hasMatch(text)) {
+    if (imageBytes == null && RegExp(r'[^\x00-\x7F]').hasMatch(text)) {
       cjkBytes = await SystemFontsService.readDefaultCjkFontBytes();
       if (cjkBytes == null) {
         return const PdfOpSaveResult(
@@ -2168,6 +2364,10 @@ class PdfEngineService {
         rotationDeg: rotationDeg,
         tile: tile,
         colorHex: colorHex,
+        imageBytes: imageBytes,
+        imageScale: imageScale,
+        spacingX: spacingX,
+        spacingY: spacingY,
         password: password,
         cjkBytes: cjkBytes,
       ),
@@ -2185,6 +2385,10 @@ class PdfEngineService {
       double rotationDeg,
       bool tile,
       String colorHex,
+      Uint8List? imageBytes,
+      double imageScale,
+      double? spacingX,
+      double? spacingY,
       String? password,
       Uint8List? cjkBytes,
     }) msg,
@@ -2203,14 +2407,39 @@ class PdfEngineService {
       pdfium.FPDF_FONT? font;
       try {
         final count = fp.FPDF_GetPageCount(doc);
-        font = msg.cjkBytes != null
-            ? _loadTtfFont(fp, doc, msg.cjkBytes!, arena)
-            : fp.FPDFText_LoadStandardFont(
-                doc,
-                'Helvetica'.toNativeUtf8(allocator: arena).cast<Char>(),
-              );
-        if (font == null || font == nullptr) {
-          return const PdfOpSaveResult(ok: false, error: '加载水印字体失败');
+        Uint8List? logoBgra;
+        var logoW = 0;
+        var logoH = 0;
+        if (msg.imageBytes != null) {
+          final decoded = img.decodeImage(msg.imageBytes!);
+          if (decoded == null || decoded.width <= 0 || decoded.height <= 0) {
+            return const PdfOpSaveResult(ok: false, error: '无法解码水印图片');
+          }
+          logoW = decoded.width;
+          logoH = decoded.height;
+          final out = Uint8List(logoW * logoH * 4);
+          var off = 0;
+          for (var y = 0; y < logoH; y++) {
+            for (var x = 0; x < logoW; x++) {
+              final px = decoded.getPixel(x, y);
+              out[off++] = px.b.toInt().clamp(0, 255);
+              out[off++] = px.g.toInt().clamp(0, 255);
+              out[off++] = px.r.toInt().clamp(0, 255);
+              out[off++] =
+                  (px.a.toDouble() * msg.opacity).round().clamp(0, 255);
+            }
+          }
+          logoBgra = out;
+        } else {
+          font = msg.cjkBytes != null
+              ? _loadTtfFont(fp, doc, msg.cjkBytes!, arena)
+              : fp.FPDFText_LoadStandardFont(
+                  doc,
+                  'Helvetica'.toNativeUtf8(allocator: arena).cast<Char>(),
+                );
+          if (font == null || font == nullptr) {
+            return const PdfOpSaveResult(ok: false, error: '加载水印字体失败');
+          }
         }
         final col = hexToColor(msg.colorHex);
         final r = (col.r * 255).round().clamp(0, 255);
@@ -2220,20 +2449,22 @@ class PdfEngineService {
 
         // 测量一次文字尺寸
         var textW = msg.text.length * msg.fontSize * 0.6;
-        final probe = fp.FPDFPageObj_CreateTextObj(doc, font, msg.fontSize);
-        if (probe != nullptr) {
-          fp.FPDFText_SetText(
-            probe,
-            _toUtf16Ptr(msg.text, arena).cast<pdfium.FPDF_WCHAR>(),
-          );
-          final l = arena<Float>();
-          final b2 = arena<Float>();
-          final r2 = arena<Float>();
-          final t2 = arena<Float>();
-          if (fp.FPDFPageObj_GetBounds(probe, l, b2, r2, t2) != 0) {
-            textW = math.max(8, r2.value - l.value);
+        if (font != null) {
+          final probe = fp.FPDFPageObj_CreateTextObj(doc, font, msg.fontSize);
+          if (probe != nullptr) {
+            fp.FPDFText_SetText(
+              probe,
+              _toUtf16Ptr(msg.text, arena).cast<pdfium.FPDF_WCHAR>(),
+            );
+            final l = arena<Float>();
+            final b2 = arena<Float>();
+            final r2 = arena<Float>();
+            final t2 = arena<Float>();
+            if (fp.FPDFPageObj_GetBounds(probe, l, b2, r2, t2) != 0) {
+              textW = math.max(8, r2.value - l.value);
+            }
+            fp.FPDFPageObj_Destroy(probe);
           }
-          fp.FPDFPageObj_Destroy(probe);
         }
 
         final targetPages = msg.pages.isEmpty
@@ -2271,22 +2502,23 @@ class PdfEngineService {
             final rad = (msg.rotationDeg + pageRot * 90.0) * math.pi / 180.0;
             final cosA = math.cos(rad);
             final sinA = math.sin(rad);
+
+            var wmW = textW;
+            var wmH = msg.fontSize;
+            if (logoBgra != null) {
+              wmW = (effVisW * msg.imageScale).clamp(24.0, effVisW * 0.9);
+              wmH = wmW * (logoH / math.max(logoW, 1));
+            }
             final spots = watermarkPlacements(
               pageWidth: effVisW,
               pageHeight: effVisH,
-              textWidth: textW,
-              textHeight: msg.fontSize,
+              textWidth: wmW,
+              textHeight: wmH,
               tile: msg.tile,
+              spacingX: msg.spacingX,
+              spacingY: msg.spacingY,
             );
             for (final spot in spots) {
-              final textObj =
-                  fp.FPDFPageObj_CreateTextObj(doc, font, msg.fontSize);
-              if (textObj == nullptr) continue;
-              fp.FPDFText_SetText(
-                textObj,
-                _toUtf16Ptr(msg.text, arena).cast<pdfium.FPDF_WCHAR>(),
-              );
-              fp.FPDFPageObj_SetFillColor(textObj, r, g, b, a);
               final centerPdf = _visualToPdfPoint(
                 visX: spot.x,
                 visY: spot.y,
@@ -2296,20 +2528,76 @@ class PdfEngineService {
                 bbLeft: bbLeft,
                 bbBottom: bbBottom,
               );
-              // 围绕中心旋转再平移到映射后的 PDF 坐标
-              final cx = textW / 2;
-              final cy = msg.fontSize * 0.35;
-              final e = centerPdf.x - (cx * cosA - cy * sinA);
-              final f = centerPdf.y - (cx * sinA + cy * cosA);
-              final matrix = arena<pdfium.FS_MATRIX>();
-              matrix.ref.a = cosA;
-              matrix.ref.b = sinA;
-              matrix.ref.c = -sinA;
-              matrix.ref.d = cosA;
-              matrix.ref.e = e;
-              matrix.ref.f = f;
-              fp.FPDFPageObj_SetMatrix(textObj, matrix);
-              fp.FPDFPage_InsertObject(page, textObj);
+              final bgra = logoBgra;
+              if (bgra != null) {
+                using((wmArena) {
+                  final imgObj = fp.FPDFPageObj_NewImageObj(doc);
+                  if (imgObj == nullptr) return;
+                  final pxPtr = wmArena<Uint8>(bgra.length);
+                  pxPtr.asTypedList(bgra.length).setAll(0, bgra);
+                  final bmp = fp.FPDFBitmap_CreateEx(
+                    logoW,
+                    logoH,
+                    pdfium.FPDFBitmap_BGRA,
+                    pxPtr.cast<Void>(),
+                    logoW * 4,
+                  );
+                  if (bmp == nullptr) {
+                    fp.FPDFPageObj_Destroy(imgObj);
+                    return;
+                  }
+                  var inserted = false;
+                  try {
+                    final pageArr = wmArena<pdfium.FPDF_PAGE>(1);
+                    pageArr[0] = page;
+                    if (fp.FPDFImageObj_SetBitmap(pageArr, 1, imgObj, bmp) == 0) {
+                      return;
+                    }
+                    final aCoeff = wmW * cosA;
+                    final bCoeff = wmW * sinA;
+                    final cCoeff = -wmH * sinA;
+                    final dCoeff = wmH * cosA;
+                    final matrix = wmArena<pdfium.FS_MATRIX>();
+                    matrix.ref.a = aCoeff;
+                    matrix.ref.b = bCoeff;
+                    matrix.ref.c = cCoeff;
+                    matrix.ref.d = dCoeff;
+                    matrix.ref.e = centerPdf.x - 0.5 * (aCoeff + cCoeff);
+                    matrix.ref.f = centerPdf.y - 0.5 * (bCoeff + dCoeff);
+                    fp.FPDFPageObj_SetMatrix(imgObj, matrix);
+                    fp.FPDFPage_InsertObject(page, imgObj);
+                    inserted = true;
+                  } finally {
+                    fp.FPDFBitmap_Destroy(bmp);
+                    if (!inserted) {
+                      fp.FPDFPageObj_Destroy(imgObj);
+                    }
+                  }
+                });
+              } else {
+                final textObj =
+                    fp.FPDFPageObj_CreateTextObj(doc, font!, msg.fontSize);
+                if (textObj == nullptr) continue;
+                fp.FPDFText_SetText(
+                  textObj,
+                  _toUtf16Ptr(msg.text, arena).cast<pdfium.FPDF_WCHAR>(),
+                );
+                fp.FPDFPageObj_SetFillColor(textObj, r, g, b, a);
+                // 围绕中心旋转再平移到映射后的 PDF 坐标
+                final cx = textW / 2;
+                final cy = msg.fontSize * 0.35;
+                final e = centerPdf.x - (cx * cosA - cy * sinA);
+                final f = centerPdf.y - (cx * sinA + cy * cosA);
+                final matrix = arena<pdfium.FS_MATRIX>();
+                matrix.ref.a = cosA;
+                matrix.ref.b = sinA;
+                matrix.ref.c = -sinA;
+                matrix.ref.d = cosA;
+                matrix.ref.e = e;
+                matrix.ref.f = f;
+                fp.FPDFPageObj_SetMatrix(textObj, matrix);
+                fp.FPDFPage_InsertObject(page, textObj);
+              }
             }
             fp.FPDFPage_GenerateContent(page);
           } finally {
@@ -2324,6 +2612,485 @@ class PdfEngineService {
         );
       } finally {
         if (font != null && font != nullptr) fp.FPDFFont_Close(font);
+        fp.FPDF_CloseDocument(doc);
+      }
+    });
+  }
+
+  static Future<PdfOpSaveResult> cropPages({
+    required String sourcePath,
+    required String targetPath,
+    required List<({int pageIndex, double left, double bottom, double right, double top})>
+        crops,
+    String? password,
+  }) =>
+      PdfrxEntryFunctions.instance.compute(
+        (msg) => _cropPagesSync(msg),
+        (sourcePath: sourcePath, targetPath: targetPath, crops: crops, password: password),
+      );
+
+  static PdfOpSaveResult _cropPagesSync(
+    ({
+      String sourcePath,
+      String targetPath,
+      List<({int pageIndex, double left, double bottom, double right, double top})>
+          crops,
+      String? password,
+    }) msg,
+  ) {
+    final fp = _getPdfium();
+    return using((arena) {
+      final doc = fp.FPDF_LoadDocument(
+        msg.sourcePath.toNativeUtf8(allocator: arena).cast<Char>(),
+        msg.password == null
+            ? nullptr.cast<Char>()
+            : msg.password!.toNativeUtf8(allocator: arena).cast<Char>(),
+      );
+      if (doc == nullptr) {
+        return const PdfOpSaveResult(ok: false, error: '无法打开文档');
+      }
+      var docClosed = false;
+      try {
+        final count = fp.FPDF_GetPageCount(doc);
+        final ml = arena<Float>();
+        final mb = arena<Float>();
+        final mr = arena<Float>();
+        final mt = arena<Float>();
+
+        for (final c in msg.crops) {
+          if (c.pageIndex < 0 || c.pageIndex >= count) continue;
+          final page = fp.FPDF_LoadPage(doc, c.pageIndex);
+          if (page == nullptr) continue;
+          try {
+            double minX = 0, minY = 0;
+            double maxX = fp.FPDF_GetPageWidth(page);
+            double maxY = fp.FPDF_GetPageHeight(page);
+            if (fp.FPDFPage_GetMediaBox(page, ml, mb, mr, mt) != 0) {
+              minX = ml.value;
+              minY = mb.value;
+              maxX = mr.value;
+              maxY = mt.value;
+            }
+            final cl = c.left.clamp(minX, maxX - 12.0).toDouble();
+            final cb = c.bottom.clamp(minY, maxY - 12.0).toDouble();
+            final cr = c.right.clamp(cl + 12.0, maxX).toDouble();
+            final ct = c.top.clamp(cb + 12.0, maxY).toDouble();
+            fp.FPDFPage_SetCropBox(page, cl, cb, cr, ct);
+          } finally {
+            fp.FPDF_ClosePage(page);
+          }
+        }
+
+        final ok = _saveDocToFile(
+          fp,
+          doc,
+          msg.targetPath,
+          arena,
+          beforeReplace: () {
+            if (!docClosed) {
+              fp.FPDF_CloseDocument(doc);
+              docClosed = true;
+            }
+          },
+        );
+        return PdfOpSaveResult(
+          ok: ok,
+          error: ok ? null : '写入裁剪结果失败',
+          pageCount: count,
+        );
+      } finally {
+        if (!docClosed) fp.FPDF_CloseDocument(doc);
+      }
+    });
+  }
+
+  /// 读取页面 MediaBox 与当前 CropBox（供裁剪对话框显示边距/尺寸）
+  static Future<
+      Map<
+          int,
+          ({
+            double mediaLeft,
+            double mediaBottom,
+            double mediaRight,
+            double mediaTop,
+            double cropLeft,
+            double cropBottom,
+            double cropRight,
+            double cropTop,
+          })>> getPageBoxes({
+    required String sourcePath,
+    required List<int> pagesZeroBased,
+    String? password,
+  }) =>
+      PdfrxEntryFunctions.instance.compute(
+        (msg) => _getPageBoxesSync(msg.sourcePath, msg.pages, msg.password),
+        (sourcePath: sourcePath, pages: pagesZeroBased, password: password),
+      );
+
+  static Map<
+      int,
+      ({
+        double mediaLeft,
+        double mediaBottom,
+        double mediaRight,
+        double mediaTop,
+        double cropLeft,
+        double cropBottom,
+        double cropRight,
+        double cropTop,
+      })> _getPageBoxesSync(
+    String sourcePath,
+    List<int> pagesZeroBased,
+    String? password,
+  ) {
+    final fp = _getPdfium();
+    final out = <
+        int,
+        ({
+          double mediaLeft,
+          double mediaBottom,
+          double mediaRight,
+          double mediaTop,
+          double cropLeft,
+          double cropBottom,
+          double cropRight,
+          double cropTop,
+        })>{};
+    return using((arena) {
+      final doc = fp.FPDF_LoadDocument(
+        sourcePath.toNativeUtf8(allocator: arena).cast<Char>(),
+        password == null
+            ? nullptr.cast<Char>()
+            : password.toNativeUtf8(allocator: arena).cast<Char>(),
+      );
+      if (doc == nullptr) return out;
+      try {
+        final count = fp.FPDF_GetPageCount(doc);
+        final ml = arena<Float>();
+        final mb = arena<Float>();
+        final mr = arena<Float>();
+        final mt = arena<Float>();
+        for (final pi in pagesZeroBased) {
+          if (pi < 0 || pi >= count) continue;
+          final page = fp.FPDF_LoadPage(doc, pi);
+          if (page == nullptr) continue;
+          try {
+            double mediaL = 0, mediaB = 0;
+            double mediaR = fp.FPDF_GetPageWidth(page);
+            double mediaT = fp.FPDF_GetPageHeight(page);
+            if (fp.FPDFPage_GetMediaBox(page, ml, mb, mr, mt) != 0) {
+              mediaL = ml.value;
+              mediaB = mb.value;
+              mediaR = mr.value;
+              mediaT = mt.value;
+            }
+            var cropL = mediaL, cropB = mediaB, cropR = mediaR, cropT = mediaT;
+            if (fp.FPDFPage_GetCropBox(page, ml, mb, mr, mt) != 0) {
+              cropL = ml.value;
+              cropB = mb.value;
+              cropR = mr.value;
+              cropT = mt.value;
+            }
+            out[pi] = (
+              mediaLeft: mediaL,
+              mediaBottom: mediaB,
+              mediaRight: mediaR,
+              mediaTop: mediaT,
+              cropLeft: cropL,
+              cropBottom: cropB,
+              cropRight: cropR,
+              cropTop: cropT,
+            );
+          } finally {
+            fp.FPDF_ClosePage(page);
+          }
+        }
+        return out;
+      } finally {
+        fp.FPDF_CloseDocument(doc);
+      }
+    });
+  }
+
+  /// 一键智能检测白边并返回建议裁剪盒
+  static Future<
+          Map<int, ({double left, double bottom, double right, double top})>>
+      autoDetectWhiteCropBoxes({
+    required String sourcePath,
+    required List<int> pagesZeroBased,
+    double paddingPt = 8.0,
+    String? password,
+  }) =>
+          PdfrxEntryFunctions.instance.compute(
+            (msg) => _autoDetectWhiteCropBoxesSync(
+              msg.sourcePath,
+              msg.pages,
+              msg.paddingPt,
+              msg.password,
+            ),
+            (
+              sourcePath: sourcePath,
+              pages: pagesZeroBased,
+              paddingPt: paddingPt,
+              password: password,
+            ),
+          );
+
+  static Map<int, ({double left, double bottom, double right, double top})>
+      _autoDetectWhiteCropBoxesSync(
+    String sourcePath,
+    List<int> pagesZeroBased,
+    double paddingPt,
+    String? password,
+  ) {
+    final fp = _getPdfium();
+    final out =
+        <int, ({double left, double bottom, double right, double top})>{};
+    return using((arena) {
+      final doc = fp.FPDF_LoadDocument(
+        sourcePath.toNativeUtf8(allocator: arena).cast<Char>(),
+        password == null
+            ? nullptr.cast<Char>()
+            : password.toNativeUtf8(allocator: arena).cast<Char>(),
+      );
+      if (doc == nullptr) return out;
+      try {
+        final count = fp.FPDF_GetPageCount(doc);
+        final ml = arena<Float>();
+        final mb = arena<Float>();
+        final mr = arena<Float>();
+        final mt = arena<Float>();
+
+        for (final pi in pagesZeroBased) {
+          if (pi < 0 || pi >= count) continue;
+          final page = fp.FPDF_LoadPage(doc, pi);
+          if (page == nullptr) continue;
+          try {
+            double mediaL = 0, mediaB = 0;
+            double mediaR = fp.FPDF_GetPageWidth(page);
+            double mediaT = fp.FPDF_GetPageHeight(page);
+            if (fp.FPDFPage_GetMediaBox(page, ml, mb, mr, mt) != 0) {
+              mediaL = ml.value;
+              mediaB = mb.value;
+              mediaR = mr.value;
+              mediaT = mt.value;
+            }
+            final mw = math.max(1.0, mediaR - mediaL);
+            final mh = math.max(1.0, mediaT - mediaB);
+            final bmpW = mw.round().clamp(64, 900);
+            final bmpH = mh.round().clamp(64, 1200);
+            final bmp = fp.FPDFBitmap_Create(bmpW, bmpH, 0);
+            if (bmp == nullptr) continue;
+            try {
+              fp.FPDFBitmap_FillRect(bmp, 0, 0, bmpW, bmpH, 0xFFFFFFFF);
+              fp.FPDF_RenderPageBitmap(bmp, page, 0, 0, bmpW, bmpH, 0, 0);
+              final bufPtr = fp.FPDFBitmap_GetBuffer(bmp).cast<Uint8>();
+              final stride = fp.FPDFBitmap_GetStride(bmp);
+              var minX = bmpW;
+              var maxX = -1;
+              var minY = bmpH;
+              var maxY = -1;
+              for (var y = 0; y < bmpH; y++) {
+                final row = bufPtr.asTypedList(stride * bmpH);
+                final rowOff = y * stride;
+                for (var x = 0; x < bmpW; x++) {
+                  final off = rowOff + x * 4;
+                  final b = row[off];
+                  final g = row[off + 1];
+                  final r = row[off + 2];
+                  if (r < 245 || g < 245 || b < 245) {
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                  }
+                }
+              }
+              if (maxX < minX || maxY < minY) continue;
+              final cl = (mediaL + (minX / bmpW) * mw - paddingPt)
+                  .clamp(mediaL, mediaR - 12.0)
+                  .toDouble();
+              final cr = (mediaL + ((maxX + 1) / bmpW) * mw + paddingPt)
+                  .clamp(cl + 12.0, mediaR)
+                  .toDouble();
+              final ct = (mediaT - (minY / bmpH) * mh + paddingPt)
+                  .clamp(mediaB + 12.0, mediaT)
+                  .toDouble();
+              final cb = (mediaT - ((maxY + 1) / bmpH) * mh - paddingPt)
+                  .clamp(mediaB, ct - 12.0)
+                  .toDouble();
+              out[pi] = (left: cl, bottom: cb, right: cr, top: ct);
+            } finally {
+              fp.FPDFBitmap_Destroy(bmp);
+            }
+          } finally {
+            fp.FPDF_ClosePage(page);
+          }
+        }
+        return out;
+      } finally {
+        fp.FPDF_CloseDocument(doc);
+      }
+    });
+  }
+
+  /// 页面重排 / 倒序 / 复制所选页（按指定 0-based 页面顺序重建文档）
+  static Future<PdfOpSaveResult> rebuildPagesInOrder({
+    required String sourcePath,
+    required String targetPath,
+    required List<int> pageOrderZeroBased,
+    String? password,
+  }) =>
+      PdfrxEntryFunctions.instance.compute(
+        (msg) => _rebuildPagesInOrderSync(
+          msg.sourcePath,
+          msg.targetPath,
+          msg.order,
+          msg.password,
+        ),
+        (
+          sourcePath: sourcePath,
+          targetPath: targetPath,
+          order: pageOrderZeroBased,
+          password: password,
+        ),
+      );
+
+  static PdfOpSaveResult _rebuildPagesInOrderSync(
+    String sourcePath,
+    String targetPath,
+    List<int> pageOrder,
+    String? password,
+  ) {
+    if (pageOrder.isEmpty) {
+      return const PdfOpSaveResult(ok: false, error: '目标页码序列为空');
+    }
+    final fp = _getPdfium();
+    return using((arena) {
+      final src = fp.FPDF_LoadDocument(
+        sourcePath.toNativeUtf8(allocator: arena).cast<Char>(),
+        password == null
+            ? nullptr.cast<Char>()
+            : password.toNativeUtf8(allocator: arena).cast<Char>(),
+      );
+      if (src == nullptr) {
+        return const PdfOpSaveResult(ok: false, error: '无法打开源文件');
+      }
+      final outDoc = fp.FPDF_CreateNewDocument();
+      if (outDoc == nullptr) {
+        fp.FPDF_CloseDocument(src);
+        return const PdfOpSaveResult(ok: false, error: '无法创建目标文档');
+      }
+      var closedOut = false;
+      var closedSrc = false;
+      try {
+        final count = fp.FPDF_GetPageCount(src);
+        final valid = pageOrder.where((i) => i >= 0 && i < count).toList();
+        if (valid.isEmpty) {
+          return const PdfOpSaveResult(ok: false, error: '没有有效页码');
+        }
+        final hasDupes = valid.toSet().length != valid.length;
+        if (!hasDupes) {
+          final idxPtr = arena<Int>(valid.length);
+          for (var i = 0; i < valid.length; i++) {
+            idxPtr[i] = valid[i];
+          }
+          if (fp.FPDF_ImportPagesByIndex(outDoc, src, idxPtr, valid.length, 0) ==
+              0) {
+            return const PdfOpSaveResult(ok: false, error: '重组页面失败');
+          }
+        } else {
+          final one = arena<Int>(1);
+          for (var outIdx = 0; outIdx < valid.length; outIdx++) {
+            one[0] = valid[outIdx];
+            if (fp.FPDF_ImportPagesByIndex(outDoc, src, one, 1, outIdx) == 0) {
+              return const PdfOpSaveResult(ok: false, error: '复制页面失败');
+            }
+          }
+        }
+        final ok = _saveDocToFile(
+          fp,
+          outDoc,
+          targetPath,
+          arena,
+          beforeReplace: () {
+            if (!closedSrc) {
+              fp.FPDF_CloseDocument(src);
+              closedSrc = true;
+            }
+            if (!closedOut) {
+              fp.FPDF_CloseDocument(outDoc);
+              closedOut = true;
+            }
+          },
+        );
+        return PdfOpSaveResult(
+          ok: ok,
+          error: ok ? null : '保存重组文档失败',
+          pageCount: valid.length,
+        );
+      } finally {
+        if (!closedOut) fp.FPDF_CloseDocument(outDoc);
+        if (!closedSrc) fp.FPDF_CloseDocument(src);
+      }
+    });
+  }
+
+  /// 提取指定页纯文本（供 TXT 导出）
+  static Future<String?> extractTextForPages({
+    required String sourcePath,
+    required List<int> pagesZeroBased,
+    String? password,
+  }) =>
+      PdfrxEntryFunctions.instance.compute(
+        (msg) => _extractTextForPagesSync(msg.sourcePath, msg.pages, msg.password),
+        (sourcePath: sourcePath, pages: pagesZeroBased, password: password),
+      );
+
+  static String? _extractTextForPagesSync(
+    String sourcePath,
+    List<int> pagesZeroBased,
+    String? password,
+  ) {
+    final fp = _getPdfium();
+    return using((arena) {
+      final doc = fp.FPDF_LoadDocument(
+        sourcePath.toNativeUtf8(allocator: arena).cast<Char>(),
+        password == null
+            ? nullptr.cast<Char>()
+            : password.toNativeUtf8(allocator: arena).cast<Char>(),
+      );
+      if (doc == nullptr) return null;
+      try {
+        final count = fp.FPDF_GetPageCount(doc);
+        final buf = StringBuffer();
+        for (final pi in pagesZeroBased) {
+          if (pi < 0 || pi >= count) continue;
+          final page = fp.FPDF_LoadPage(doc, pi);
+          if (page == nullptr) continue;
+          try {
+            final textPage = fp.FPDFText_LoadPage(page);
+            if (textPage == nullptr) continue;
+            try {
+              final chars = fp.FPDFText_CountChars(textPage);
+              buf.writeln('===== 第 ${pi + 1} 页 =====');
+              final pageBuf = StringBuffer();
+              for (var ci = 0; ci < chars; ci++) {
+                final u = fp.FPDFText_GetUnicode(textPage, ci);
+                if (u == 0 || u == 0x0D) continue;
+                pageBuf.writeCharCode(u);
+              }
+              buf.writeln(pageBuf.toString().trimRight());
+              buf.writeln();
+            } finally {
+              fp.FPDFText_ClosePage(textPage);
+            }
+          } finally {
+            fp.FPDF_ClosePage(page);
+          }
+        }
+        return buf.toString();
+      } finally {
         fp.FPDF_CloseDocument(doc);
       }
     });
@@ -2364,7 +3131,27 @@ class PdfEngineService {
       for (var ci = 0; ci < task.chunks.length; ci++) {
         if (isCancelled?.call() ?? false) break;
         final chunk = task.chunks[ci];
-        final target = _uniqueFilePath(dir, '$stem-${ci + 1}.pdf');
+        final rawLabel = (task.chunkLabels != null && ci < task.chunkLabels!.length)
+            ? (task.chunkLabels![ci] ?? '')
+            : '';
+        final safeLabel = rawLabel
+            .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]+'), '_')
+            .trim();
+        final tpl = (task.fileNameTemplate != null &&
+                task.fileNameTemplate!.trim().isNotEmpty)
+            ? task.fileNameTemplate!.trim()
+            : '{name}-{index}';
+        var outName = tpl
+            .replaceAll('{name}', stem)
+            .replaceAll('{index}', '${ci + 1}')
+            .replaceAll(
+              '{bookmark}',
+              safeLabel.isEmpty ? 'sec${ci + 1}' : safeLabel,
+            );
+        if (!outName.toLowerCase().endsWith('.pdf')) {
+          outName = '$outName.pdf';
+        }
+        final target = _uniqueFilePath(dir, outName);
         final res = await exportPdfPages(
           sourcePath: task.path,
           targetPath: target,
@@ -2620,4 +3407,728 @@ class PdfEngineService {
 
   static Future<void> logSaved(String action, String path) =>
       AppDataService.log('info', 'pdf', action, {'file': p.basename(path)});
+
+  /// 将已输入密码解密打开的 PDF 另存为完全无密码的新副本（保留批注）。
+  static Future<PdfOpSaveResult> decryptToPlainPdf({
+    required String sourcePath,
+    required String targetPath,
+    String? password,
+    List<PdfAnnotationItem> annotations = const [],
+    Map<String, Uint8List> resolvedImages = const {},
+  }) async {
+    final inspect = await inspectDocument(sourcePath, password: password);
+    if (!inspect.ok) {
+      return PdfOpSaveResult(
+        ok: false,
+        error: inspect.error ?? '无法读取或验证加密文档密码',
+      );
+    }
+    final allPages = List<int>.generate(inspect.pageCount, (i) => i);
+    return exportPdfPages(
+      sourcePath: sourcePath,
+      targetPath: targetPath,
+      pagesZeroBased: allPages,
+      includeAnnotations: annotations.isNotEmpty,
+      annotations: annotations,
+      password: password,
+      resolvedImages: resolvedImages,
+    );
+  }
+
+  /// 应用密文永久涂黑（混合策略）：
+  /// - 若相交对象全部完整落于涂黑矩形内部且非复杂表单/渐变对象，直接物理删除对象并写入实色填充矩形，保留页内其余文本矢量可选；
+  /// - 若涂黑区横跨文本串或局部裁剪复杂路径/位图/Form XObject，则自动回退到受影响页面的高 DPI 栅格重绘覆盖，确保零敏感字符或像素残留。
+  static Future<PdfRedactResult> applyRedactions({
+    required String sourcePath,
+    required String targetPath,
+    required List<PdfAnnotationItem> redactions,
+    String? password,
+  }) async {
+    if (redactions.isEmpty) {
+      return const PdfRedactResult(ok: false, error: '没有可应用的涂黑标记');
+    }
+    final cjkBytes = await SystemFontsService.readDefaultCjkFontBytes();
+    final tmpSource = p.join(
+      Directory.systemTemp.path,
+      'pdf_ed_redact_src_${DateTime.now().microsecondsSinceEpoch}.pdf',
+    );
+    await File(sourcePath).copy(tmpSource);
+    try {
+      return await PdfrxEntryFunctions.instance.compute(
+        (msg) => _applyRedactionsSync(
+          msg.tmpSource,
+          msg.targetPath,
+          msg.redactions,
+          msg.password,
+          msg.cjkBytes,
+        ),
+        (
+          tmpSource: tmpSource,
+          targetPath: targetPath,
+          redactions: redactions,
+          password: password,
+          cjkBytes: cjkBytes,
+        ),
+      );
+    } finally {
+      final f = File(tmpSource);
+      if (f.existsSync()) {
+        await f.delete().catchError((_) => f);
+      }
+    }
+  }
+
+  static PdfRedactResult _applyRedactionsSync(
+    String sourcePath,
+    String targetPath,
+    List<PdfAnnotationItem> redactions,
+    String? password,
+    Uint8List? cjkBytes,
+  ) {
+    final fp = _getPdfium();
+    return using((arena) {
+      final doc = fp.FPDF_LoadDocument(
+        sourcePath.toNativeUtf8(allocator: arena).cast<Char>(),
+        password == null
+            ? nullptr.cast<Char>()
+            : password.toNativeUtf8(allocator: arena).cast<Char>(),
+      );
+      if (doc == nullptr) {
+        return const PdfRedactResult(ok: false, error: '无法加载 PDF 文档');
+      }
+      var docClosed = false;
+      pdfium.FPDF_FONT? textFont;
+      try {
+        final count = fp.FPDF_GetPageCount(doc);
+        final byPage = <int, List<PdfAnnotationItem>>{};
+        for (final r in redactions) {
+          if (r.page >= 0 && r.page < count) {
+            byPage.putIfAbsent(r.page, () => []).add(r);
+          }
+        }
+        if (byPage.isEmpty) {
+          return const PdfRedactResult(ok: false, error: '未匹配有效涂黑页面');
+        }
+        if (cjkBytes != null) {
+          textFont = _loadTtfFont(fp, doc, cjkBytes, arena);
+        }
+        textFont ??= fp.FPDFText_LoadStandardFont(
+          doc,
+          'Helvetica'.toNativeUtf8(allocator: arena).cast<Char>(),
+        );
+
+        var vectorPages = 0;
+        var rasterFallbackPages = 0;
+        var removedObjects = 0;
+        final bboxPtr = arena<pdfium.FS_RECTF>();
+        final lPtr = arena<Float>();
+        final bPtr = arena<Float>();
+        final rPtr = arena<Float>();
+        final tPtr = arena<Float>();
+        final keyPtr =
+            'PdEditorData'.toNativeUtf8(allocator: arena).cast<Char>();
+
+        for (final entry in byPage.entries) {
+          final pi = entry.key;
+          final pageRedacts = entry.value;
+          final page = fp.FPDF_LoadPage(doc, pi);
+          if (page == nullptr) continue;
+          try {
+            var bbLeft = 0.0;
+            var bbBottom = 0.0;
+            if (fp.FPDF_GetPageBoundingBox(page, bboxPtr) != 0) {
+              bbLeft = bboxPtr.ref.left;
+              bbBottom = bboxPtr.ref.bottom;
+            }
+
+            final boxes = [
+              for (final r in pageRedacts)
+                (
+                  item: r,
+                  l: bbLeft + r.bbox.x,
+                  b: bbBottom + r.bbox.y,
+                  r: bbLeft + r.bbox.right,
+                  t: bbBottom + r.bbox.top,
+                ),
+            ];
+
+            // 清除相交的 PDF 原生注释（非 PdEditorData）以及涂黑区域本身
+            final ac = fp.FPDFPage_GetAnnotCount(page);
+            for (var ai = ac - 1; ai >= 0; ai--) {
+              final annot = fp.FPDFPage_GetAnnot(page, ai);
+              if (annot == nullptr) continue;
+              var shouldRemove = false;
+              try {
+                final aRect = arena<pdfium.FS_RECTF>();
+                if (fp.FPDFAnnot_GetRect(annot, aRect) != 0) {
+                  for (final bx in boxes) {
+                    if (aRect.ref.right >= bx.l - 0.5 &&
+                        aRect.ref.left <= bx.r + 0.5 &&
+                        aRect.ref.top >= bx.b - 0.5 &&
+                        aRect.ref.bottom <= bx.t + 0.5) {
+                      shouldRemove = true;
+                      break;
+                    }
+                  }
+                }
+              } finally {
+                fp.FPDFPage_CloseAnnot(annot);
+              }
+              if (shouldRemove) {
+                fp.FPDFPage_RemoveAnnot(page, ai);
+              }
+            }
+
+            final objCount = fp.FPDFPage_CountObjects(page);
+            final wholeIndicesToRemove = <int>[];
+            var needsRasterFallback = false;
+
+            for (var oi = 0; oi < objCount; oi++) {
+              final obj = fp.FPDFPage_GetObject(page, oi);
+              if (obj == nullptr) continue;
+              if (fp.FPDFPageObj_GetBounds(obj, lPtr, bPtr, rPtr, tPtr) == 0) {
+                continue;
+              }
+              final ol = lPtr.value;
+              final ob = bPtr.value;
+              final or = rPtr.value;
+              final ot = tPtr.value;
+
+              var intersects = false;
+              var whollyInsideAny = false;
+              for (final bx in boxes) {
+                if (or >= bx.l - 0.5 &&
+                    ol <= bx.r + 0.5 &&
+                    ot >= bx.b - 0.5 &&
+                    ob <= bx.t + 0.5) {
+                  intersects = true;
+                  if (ol >= bx.l - 0.8 &&
+                      or <= bx.r + 0.8 &&
+                      ob >= bx.b - 0.8 &&
+                      ot <= bx.t + 0.8) {
+                    whollyInsideAny = true;
+                  }
+                }
+              }
+              if (!intersects) continue;
+
+              final objType = fp.FPDFPageObj_GetType(obj);
+              if (whollyInsideAny &&
+                  objType != pdfium.FPDF_PAGEOBJ_FORM &&
+                  objType != pdfium.FPDF_PAGEOBJ_SHADING) {
+                wholeIndicesToRemove.add(oi);
+              } else {
+                needsRasterFallback = true;
+                break;
+              }
+            }
+
+            if (!needsRasterFallback) {
+              for (var k = wholeIndicesToRemove.length - 1; k >= 0; k--) {
+                final obj = fp.FPDFPage_GetObject(page, wholeIndicesToRemove[k]);
+                if (obj != nullptr && fp.FPDFPage_RemoveObject(page, obj) != 0) {
+                  fp.FPDFPageObj_Destroy(obj);
+                  removedObjects++;
+                }
+              }
+              for (final bx in boxes) {
+                final c = hexToColor(bx.item.color, opacity: 1.0);
+                final rectObj = fp.FPDFPageObj_CreateNewRect(
+                  bx.l,
+                  bx.b,
+                  bx.r - bx.l,
+                  bx.t - bx.b,
+                );
+                if (rectObj != nullptr) {
+                  fp.FPDFPath_SetDrawMode(
+                    rectObj,
+                    pdfium.FPDF_FILLMODE_WINDING,
+                    0,
+                  );
+                  fp.FPDFPageObj_SetFillColor(
+                    rectObj,
+                    (c.r * 255).round().clamp(0, 255),
+                    (c.g * 255).round().clamp(0, 255),
+                    (c.b * 255).round().clamp(0, 255),
+                    255,
+                  );
+                  fp.FPDFPage_InsertObject(page, rectObj);
+                }
+              }
+              fp.FPDFPage_GenerateContent(page);
+              vectorPages++;
+            } else {
+              // 混合回退路径：300 DPI 无失真位图烧录涂黑区域，彻底消除底层像素与文字对象
+              final origRot = fp.FPDFPage_GetRotation(page);
+              fp.FPDFPage_SetRotation(page, 0);
+              final rawW = math.max(1.0, fp.FPDF_GetPageWidthF(page));
+              final rawH = math.max(1.0, fp.FPDF_GetPageHeightF(page));
+
+              // 临时隐藏仍需保留在界面上编辑的 /PdEditorData 批注
+              final hiddenOrigFlags = <({int idx, int oldFlags})>[];
+              final curAc = fp.FPDFPage_GetAnnotCount(page);
+              for (var ai = 0; ai < curAc; ai++) {
+                final a = fp.FPDFPage_GetAnnot(page, ai);
+                if (a == nullptr) continue;
+                try {
+                  if (fp.FPDFAnnot_HasKey(a, keyPtr) != 0) {
+                    final oldF = fp.FPDFAnnot_GetFlags(a);
+                    hiddenOrigFlags.add((idx: ai, oldFlags: oldF));
+                    fp.FPDFAnnot_SetFlags(
+                      a,
+                      oldF |
+                          pdfium.FPDF_ANNOT_FLAG_HIDDEN |
+                          pdfium.FPDF_ANNOT_FLAG_NOVIEW,
+                    );
+                  }
+                } finally {
+                  fp.FPDFPage_CloseAnnot(a);
+                }
+              }
+
+              final renderScale = math.min(
+                300.0 / 72.0,
+                4200.0 / math.max(rawW, rawH),
+              );
+              final pxW = math.max(1, (rawW * renderScale).round());
+              final pxH = math.max(1, (rawH * renderScale).round());
+              final byteCount = pxW * pxH * 4;
+              final buf = arena<Uint8>(byteCount);
+              final bmp = fp.FPDFBitmap_CreateEx(
+                pxW,
+                pxH,
+                pdfium.FPDFBitmap_BGRA,
+                buf.cast<Void>(),
+                pxW * 4,
+              );
+              if (bmp != nullptr) {
+                try {
+                  fp.FPDFBitmap_FillRect(bmp, 0, 0, pxW, pxH, 0xFFFFFFFF);
+                  fp.FPDF_RenderPageBitmap(
+                    bmp,
+                    page,
+                    0,
+                    0,
+                    pxW,
+                    pxH,
+                    0,
+                    pdfium.FPDF_ANNOT,
+                  );
+                  final bgra = buf.asTypedList(byteCount);
+                  final raster = img.Image(
+                    width: pxW,
+                    height: pxH,
+                    numChannels: 3,
+                  );
+                  for (var y = 0; y < pxH; y++) {
+                    final rowOff = y * pxW * 4;
+                    for (var x = 0; x < pxW; x++) {
+                      final si = rowOff + x * 4;
+                      raster.setPixelRgb(x, y, bgra[si + 2], bgra[si + 1], bgra[si]);
+                    }
+                  }
+                  for (final r in pageRedacts) {
+                    final fillColor = hexToColor(r.color, opacity: 1.0);
+                    final x1 = ((r.bbox.x / rawW) * pxW).floor().clamp(0, pxW - 1);
+                    final x2 = ((r.bbox.right / rawW) * pxW).ceil().clamp(0, pxW);
+                    final y1 = (((rawH - r.bbox.top) / rawH) * pxH)
+                        .floor()
+                        .clamp(0, pxH - 1);
+                    final y2 = (((rawH - r.bbox.y) / rawH) * pxH)
+                        .ceil()
+                        .clamp(0, pxH);
+                    if (x2 > x1 && y2 > y1) {
+                      img.fillRect(
+                        raster,
+                        x1: x1,
+                        y1: y1,
+                        x2: x2,
+                        y2: y2,
+                        color: img.ColorRgb8(
+                          (fillColor.r * 255).round().clamp(0, 255),
+                          (fillColor.g * 255).round().clamp(0, 255),
+                          (fillColor.b * 255).round().clamp(0, 255),
+                        ),
+                      );
+                    }
+                  }
+
+                  // 恢复批注可见状态后再清理旧页对象并植入烧录后的图像页
+                  for (final hf in hiddenOrigFlags) {
+                    final a = fp.FPDFPage_GetAnnot(page, hf.idx);
+                    if (a != nullptr) {
+                      fp.FPDFAnnot_SetFlags(a, hf.oldFlags);
+                      fp.FPDFPage_CloseAnnot(a);
+                    }
+                  }
+
+                  final curCount = fp.FPDFPage_CountObjects(page);
+                  for (var oi = curCount - 1; oi >= 0; oi--) {
+                    final oldObj = fp.FPDFPage_GetObject(page, oi);
+                    if (oldObj != nullptr &&
+                        fp.FPDFPage_RemoveObject(page, oldObj) != 0) {
+                      fp.FPDFPageObj_Destroy(oldObj);
+                      removedObjects++;
+                    }
+                  }
+
+                  final jpegBytes = Uint8List.fromList(
+                    img.encodeJpg(raster, quality: 92),
+                  );
+                  final imgObj = fp.FPDFPageObj_NewImageObj(doc);
+                  if (imgObj != nullptr) {
+                    final pageArr = arena<pdfium.FPDF_PAGE>(1);
+                    pageArr[0] = page;
+                    final loaded = _loadJpegBytesInline(
+                      fp,
+                      pageArr,
+                      1,
+                      imgObj,
+                      jpegBytes,
+                      arena,
+                    );
+                    if (loaded) {
+                      fp.FPDFImageObj_SetMatrix(
+                        imgObj,
+                        rawW,
+                        0.0,
+                        0.0,
+                        rawH,
+                        bbLeft,
+                        bbBottom,
+                      );
+                      fp.FPDFPage_InsertObject(page, imgObj);
+                    } else {
+                      fp.FPDFPageObj_Destroy(imgObj);
+                    }
+                  }
+                } finally {
+                  fp.FPDFBitmap_Destroy(bmp);
+                }
+              }
+              fp.FPDFPage_SetRotation(page, origRot);
+              fp.FPDFPage_GenerateContent(page);
+              rasterFallbackPages++;
+            }
+          } finally {
+            fp.FPDF_ClosePage(page);
+          }
+        }
+
+        final saved = _saveDocToFile(
+          fp,
+          doc,
+          targetPath,
+          arena,
+          beforeReplace: () {
+            final tf = textFont;
+            if (tf != null) {
+              fp.FPDFFont_Close(tf);
+              textFont = null;
+            }
+            if (!docClosed) {
+              fp.FPDF_CloseDocument(doc);
+              docClosed = true;
+            }
+          },
+        );
+        return PdfRedactResult(
+          ok: saved,
+          redactedPages: byPage.length,
+          vectorPages: vectorPages,
+          rasterFallbackPages: rasterFallbackPages,
+          removedObjects: removedObjects,
+          error: saved ? null : '保存涂黑后 PDF 失败',
+        );
+      } finally {
+        final tf = textFont;
+        if (tf != null) {
+          fp.FPDFFont_Close(tf);
+        }
+        if (!docClosed) {
+          fp.FPDF_CloseDocument(doc);
+        }
+      }
+    });
+  }
+
+  /// PDF 压缩与图像优化：扫描高分内嵌位图并按目标 DPI 下采样及 JPEG 重编码
+  static Future<PdfCompressResult> compressPdf({
+    required String sourcePath,
+    required String targetPath,
+    required int maxDpi,
+    required int jpegQuality,
+    String? password,
+  }) async {
+    final origFile = File(sourcePath);
+    if (!origFile.existsSync()) {
+      return const PdfCompressResult(ok: false, error: '找不到源 PDF 文件');
+    }
+    final origBytes = origFile.lengthSync();
+    final tmpSource = p.join(
+      Directory.systemTemp.path,
+      'pdf_ed_cmp_src_${DateTime.now().microsecondsSinceEpoch}.pdf',
+    );
+    await origFile.copy(tmpSource);
+    try {
+      return await PdfrxEntryFunctions.instance.compute(
+        (msg) => _compressPdfSync(
+          msg.tmpSource,
+          msg.targetPath,
+          msg.origBytes,
+          msg.maxDpi,
+          msg.jpegQuality,
+          msg.password,
+        ),
+        (
+          tmpSource: tmpSource,
+          targetPath: targetPath,
+          origBytes: origBytes,
+          maxDpi: maxDpi.clamp(72, 600),
+          jpegQuality: jpegQuality.clamp(25, 95),
+          password: password,
+        ),
+      );
+    } finally {
+      final f = File(tmpSource);
+      if (f.existsSync()) {
+        await f.delete().catchError((_) => f);
+      }
+    }
+  }
+
+  static PdfCompressResult _compressPdfSync(
+    String sourcePath,
+    String targetPath,
+    int originalBytes,
+    int maxDpi,
+    int jpegQuality,
+    String? password,
+  ) {
+    final fp = _getPdfium();
+    return using((arena) {
+      final doc = fp.FPDF_LoadDocument(
+        sourcePath.toNativeUtf8(allocator: arena).cast<Char>(),
+        password == null
+            ? nullptr.cast<Char>()
+            : password.toNativeUtf8(allocator: arena).cast<Char>(),
+      );
+      if (doc == nullptr) {
+        return const PdfCompressResult(ok: false, error: '无法打开文档进行压缩');
+      }
+      var docClosed = false;
+      var optimizedCount = 0;
+      try {
+        final pageCount = fp.FPDF_GetPageCount(doc);
+        final matPtr = arena<pdfium.FS_MATRIX>();
+        for (var pi = 0; pi < pageCount; pi++) {
+          final page = fp.FPDF_LoadPage(doc, pi);
+          if (page == nullptr) continue;
+          var pageModified = false;
+          try {
+            final pageArr = arena<pdfium.FPDF_PAGE>(1);
+            pageArr[0] = page;
+            final objCount = fp.FPDFPage_CountObjects(page);
+            for (var oi = 0; oi < objCount; oi++) {
+              final obj = fp.FPDFPage_GetObject(page, oi);
+              if (obj == nullptr ||
+                  fp.FPDFPageObj_GetType(obj) != pdfium.FPDF_PAGEOBJ_IMAGE) {
+                continue;
+              }
+              if (fp.FPDFPageObj_GetMatrix(obj, matPtr) == 0) continue;
+              final ma = matPtr.ref.a;
+              final mb = matPtr.ref.b;
+              final mc = matPtr.ref.c;
+              final md = matPtr.ref.d;
+              final me = matPtr.ref.e;
+              final mf = matPtr.ref.f;
+              final dispW = math.sqrt(ma * ma + mb * mb);
+              final dispH = math.sqrt(mc * mc + md * md);
+              if (dispW < 8 || dispH < 8) continue;
+
+              final bmp = fp.FPDFImageObj_GetBitmap(obj);
+              if (bmp == nullptr) continue;
+              try {
+                final bw = fp.FPDFBitmap_GetWidth(bmp);
+                final bh = fp.FPDFBitmap_GetHeight(bmp);
+                if (bw <= 64 && bh <= 64) continue;
+                final fmt = fp.FPDFBitmap_GetFormat(bmp);
+                final stride = fp.FPDFBitmap_GetStride(bmp);
+                final bufPtr = fp.FPDFBitmap_GetBuffer(bmp).cast<Uint8>();
+
+                final effDpiX = bw / (dispW / 72.0);
+                final effDpiY = bh / (dispH / 72.0);
+                final effDpi = math.max(effDpiX, effDpiY);
+                final rawStreamLen =
+                    fp.FPDFImageObj_GetImageDataRaw(obj, nullptr, 0);
+                final needsDownsample = effDpi > maxDpi * 1.08;
+                if (!needsDownsample &&
+                    rawStreamLen > 0 &&
+                    rawStreamLen < 48 * 1024) {
+                  continue;
+                }
+
+                // 含透明像素的 BGRA 图片保留无损透明通道，避免白/黑底破坏图标
+                if (fmt == pdfium.FPDFBitmap_BGRA) {
+                  var hasAlpha = false;
+                  for (var y = 0; y < bh && !hasAlpha; y += 2) {
+                    final rowBase = y * stride;
+                    for (var x = 0; x < bw; x += 2) {
+                      if (bufPtr[rowBase + x * 4 + 3] < 252) {
+                        hasAlpha = true;
+                        break;
+                      }
+                    }
+                  }
+                  if (hasAlpha) continue;
+                }
+
+                final rgb = img.Image(width: bw, height: bh, numChannels: 3);
+                for (var y = 0; y < bh; y++) {
+                  final rowBase = y * stride;
+                  if (fmt == pdfium.FPDFBitmap_Gray) {
+                    for (var x = 0; x < bw; x++) {
+                      final g = bufPtr[rowBase + x];
+                      rgb.setPixelRgb(x, y, g, g, g);
+                    }
+                  } else if (fmt == pdfium.FPDFBitmap_BGR) {
+                    for (var x = 0; x < bw; x++) {
+                      final si = rowBase + x * 3;
+                      rgb.setPixelRgb(
+                        x,
+                        y,
+                        bufPtr[si + 2],
+                        bufPtr[si + 1],
+                        bufPtr[si],
+                      );
+                    }
+                  } else {
+                    for (var x = 0; x < bw; x++) {
+                      final si = rowBase + x * 4;
+                      rgb.setPixelRgb(
+                        x,
+                        y,
+                        bufPtr[si + 2],
+                        bufPtr[si + 1],
+                        bufPtr[si],
+                      );
+                    }
+                  }
+                }
+
+                img.Image finalImg = rgb;
+                if (needsDownsample) {
+                  final ratio = maxDpi / effDpi;
+                  final tw = math.max(32, (bw * ratio).round());
+                  final th = math.max(32, (bh * ratio).round());
+                  if (tw < bw && th < bh) {
+                    finalImg = img.copyResize(
+                      rgb,
+                      width: tw,
+                      height: th,
+                      interpolation: img.Interpolation.linear,
+                    );
+                  }
+                }
+
+                final jpegBytes = Uint8List.fromList(
+                  img.encodeJpg(finalImg, quality: jpegQuality),
+                );
+                if (rawStreamLen > 0 && jpegBytes.length >= rawStreamLen * 0.96) {
+                  continue;
+                }
+
+                final swapped = using(
+                  (imgArena) => _loadJpegBytesInline(
+                    fp,
+                    pageArr,
+                    1,
+                    obj,
+                    jpegBytes,
+                    imgArena,
+                  ),
+                );
+                if (swapped) {
+                  fp.FPDFImageObj_SetMatrix(obj, ma, mb, mc, md, me, mf);
+                  optimizedCount++;
+                  pageModified = true;
+                }
+              } finally {
+                fp.FPDFBitmap_Destroy(bmp);
+              }
+            }
+            if (pageModified) {
+              fp.FPDFPage_GenerateContent(page);
+            }
+          } finally {
+            fp.FPDF_ClosePage(page);
+          }
+        }
+
+        final ok = _saveDocToFile(
+          fp,
+          doc,
+          targetPath,
+          arena,
+          beforeReplace: () {
+            if (!docClosed) {
+              fp.FPDF_CloseDocument(doc);
+              docClosed = true;
+            }
+          },
+        );
+        final outSize =
+            ok && File(targetPath).existsSync() ? File(targetPath).lengthSync() : 0;
+        return PdfCompressResult(
+          ok: ok,
+          originalBytes: originalBytes,
+          compressedBytes: outSize,
+          imagesOptimized: optimizedCount,
+          error: ok ? null : '写入压缩 PDF 失败',
+        );
+      } finally {
+        if (!docClosed) {
+          fp.FPDF_CloseDocument(doc);
+        }
+      }
+    });
+  }
+
+  static bool _loadJpegBytesInline(
+    pdfium.PDFium fp,
+    Pointer<pdfium.FPDF_PAGE> pageArr,
+    int pageCount,
+    pdfium.FPDF_PAGEOBJECT imgObj,
+    Uint8List jpegBytes,
+    Arena arena,
+  ) {
+    int getBlock(
+      Pointer<Void> param,
+      int position,
+      Pointer<UnsignedChar> pBuf,
+      int size,
+    ) {
+      if (position < 0 || position + size > jpegBytes.length) return 0;
+      pBuf
+          .cast<Uint8>()
+          .asTypedList(size)
+          .setRange(0, size, jpegBytes, position);
+      return 1;
+    }
+
+    final cb = _NativeFileGetBlockCallable.isolateLocal(
+      getBlock,
+      exceptionalReturn: 0,
+    );
+    try {
+      final fa = arena<pdfium.FPDF_FILEACCESS>();
+      fa.ref.m_FileLen = jpegBytes.length;
+      fa.ref.m_GetBlock = cb.nativeFunction;
+      fa.ref.m_Param = nullptr;
+      return fp.FPDFImageObj_LoadJpegFileInline(pageArr, pageCount, imgObj, fa) !=
+          0;
+    } finally {
+      cb.close();
+    }
+  }
 }

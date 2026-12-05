@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 
 import '../models/annotation_model.dart';
@@ -218,8 +220,8 @@ class ExportAndPrintService {
     }
   }
 
-  /// 逐页导出多张 PNG 到指定目录
-  static Future<ExportImagesResult> exportEachPng({
+  /// 逐页导出多张图片（PNG 或 JPG，支持自定义 DPI）
+  static Future<ExportImagesResult> exportEachImages({
     required String filePath,
     required String targetDir,
     required String stem,
@@ -230,12 +232,17 @@ class ExportAndPrintService {
     required bool includeAnnotations,
     required List<PdfAnnotationItem> allAnnotations,
     required Map<String, ui.Image> loadedImages,
+    double dpi = 144.0,
+    bool asJpeg = false,
+    int jpegQuality = 90,
     String? password,
     void Function(int done, int total)? onProgress,
   }) async {
     final written = <String>[];
     final dir = Directory(targetDir);
     if (!dir.existsSync()) dir.createSync(recursive: true);
+    final renderScale = (dpi / 72.0).clamp(0.5, 10.0);
+    final ext = asJpeg ? 'jpg' : 'png';
 
     for (var i = 0; i < pagesZeroBased.length; i++) {
       final pi = pagesZeroBased[i];
@@ -247,7 +254,7 @@ class ExportAndPrintService {
       final res = await renderPagePng(
         filePath: filePath,
         pageIndex: pi,
-        scale: 2.0,
+        scale: renderScale,
         viewRotationDeg: viewRotationDeg,
         pageRotationDeg: pageRot,
         pageDisplayWidthPt: sz.w,
@@ -264,16 +271,59 @@ class ExportAndPrintService {
           error: '第 ${pi + 1} 页渲染失败',
         );
       }
+      var outBytes = res.pngBytes;
+      if (asJpeg) {
+        outBytes = await Isolate.run(() {
+          final decoded = img.decodePng(res.pngBytes);
+          if (decoded == null) return res.pngBytes;
+          return Uint8List.fromList(
+            img.encodeJpg(decoded, quality: jpegQuality.clamp(40, 100)),
+          );
+        });
+      }
       final outPath =
-          PdfEngineService.uniquePath(targetDir, '$stem-p${pi + 1}.png');
-      await AppDataService.atomicWriteBytes(outPath, res.pngBytes);
+          PdfEngineService.uniquePath(targetDir, '$stem-p${pi + 1}.$ext');
+      await AppDataService.atomicWriteBytes(outPath, outBytes);
       written.add(outPath);
       onProgress?.call(i + 1, pagesZeroBased.length);
     }
     return ExportImagesResult(ok: true, savedPaths: written);
   }
 
-  /// 导出拼接长图（支持纵向/横向 + 自动内存降档）
+  /// 逐页导出多张 PNG 到指定目录
+  static Future<ExportImagesResult> exportEachPng({
+    required String filePath,
+    required String targetDir,
+    required String stem,
+    required List<int> pagesZeroBased,
+    required List<({double w, double h})> pageSizes,
+    required List<int> pageRotations,
+    required int viewRotationDeg,
+    required bool includeAnnotations,
+    required List<PdfAnnotationItem> allAnnotations,
+    required Map<String, ui.Image> loadedImages,
+    double dpi = 144.0,
+    String? password,
+    void Function(int done, int total)? onProgress,
+  }) =>
+      exportEachImages(
+        filePath: filePath,
+        targetDir: targetDir,
+        stem: stem,
+        pagesZeroBased: pagesZeroBased,
+        pageSizes: pageSizes,
+        pageRotations: pageRotations,
+        viewRotationDeg: viewRotationDeg,
+        includeAnnotations: includeAnnotations,
+        allAnnotations: allAnnotations,
+        loadedImages: loadedImages,
+        dpi: dpi,
+        asJpeg: false,
+        password: password,
+        onProgress: onProgress,
+      );
+
+  /// 导出拼接长图（支持纵向/横向 + 自定义 DPI + 自动内存降档）
   static Future<ExportImagesResult> exportLongPng({
     required String filePath,
     required String targetPath,
@@ -285,12 +335,14 @@ class ExportAndPrintService {
     required bool includeAnnotations,
     required List<PdfAnnotationItem> allAnnotations,
     required Map<String, ui.Image> loadedImages,
+    double dpi = 144.0,
     String? password,
     void Function(int done, int total)? onProgress,
   }) async {
     if (pagesZeroBased.isEmpty) {
       return const ExportImagesResult(ok: false, error: '未选择页面');
     }
+    final requestedScale = (dpi / 72.0).clamp(0.5, 10.0);
     final rotSteps = ((viewRotationDeg ~/ 90) % 4 + 4) % 4;
     var totalSpanPt = 0.0;
     var maxCrossPt = 0.0;
@@ -303,7 +355,7 @@ class ExportAndPrintService {
     }
 
     double chosenScale = 0;
-    for (var s = 2.0; s >= 0.25; s /= 2.0) {
+    for (var s = requestedScale; s >= 0.25; s /= 2.0) {
       final span = totalSpanPt * s;
       final other = maxCrossPt * s;
       if (span <= _maxLongSide &&
@@ -406,7 +458,7 @@ class ExportAndPrintService {
     }
   }
 
-  /// 调用 Win32 GDI 打印（每次只保留单页位图在临时文件，峰值内存极低）
+  /// 流式分页 GDI 打印（先弹窗启动 PrintDoc，再逐页渲染即打即删，支持中途取消）
   static Future<NativePrintResult> printPages({
     required String filePath,
     required String jobName,
@@ -420,11 +472,32 @@ class ExportAndPrintService {
     required Map<String, ui.Image> loadedImages,
     String? password,
     void Function(int done, int total)? onProgress,
+    bool Function()? isCancelled,
   }) async {
-    final jobId = await NativeBridge.printPrepare(jobName);
-    if (jobId == null) {
-      return const NativePrintResult(ok: false, error: '无法初始化打印任务');
+    if (pagesZeroBased.isEmpty) {
+      return const NativePrintResult(ok: false, error: '没有可打印的页面');
     }
+    final rotSteps = ((viewRotationDeg ~/ 90) % 4 + 4) % 4;
+    final firstSz = pageSizes[pagesZeroBased.first];
+    final firstW = rotSteps.isOdd ? firstSz.h : firstSz.w;
+    final firstH = rotSteps.isOdd ? firstSz.w : firstSz.h;
+
+    final startRes = await NativeBridge.printStartStream(
+      jobName: jobName,
+      pageCount: pagesZeroBased.length,
+      firstWidthPt: firstW,
+      firstHeightPt: firstH,
+    );
+    if (startRes.canceled) {
+      return const NativePrintResult(ok: false, canceled: true);
+    }
+    if (!startRes.ok || startRes.jobId == null) {
+      return NativePrintResult(
+        ok: false,
+        error: startRes.error ?? '无法初始化打印任务',
+      );
+    }
+    final jobId = startRes.jobId!;
     final scale = quality.dpi / 72.0;
     final tmpDir = Directory(
       p.join(
@@ -434,10 +507,30 @@ class ExportAndPrintService {
     );
     tmpDir.createSync(recursive: true);
 
+    final copies = math.max(1, startRes.copies);
+    final emitOrder = <int>[];
+    if (startRes.collate) {
+      for (var c = 0; c < copies; c++) {
+        emitOrder.addAll(pagesZeroBased);
+      }
+    } else {
+      for (final pi in pagesZeroBased) {
+        for (var c = 0; c < copies; c++) {
+          emitOrder.add(pi);
+        }
+      }
+    }
+
+    var ended = false;
     try {
-      for (var i = 0; i < pagesZeroBased.length; i++) {
-        final pi = pagesZeroBased[i];
-        onProgress?.call(i, pagesZeroBased.length);
+      for (var i = 0; i < emitOrder.length; i++) {
+        if (isCancelled?.call() ?? false) {
+          await NativeBridge.printEndStream(jobId, abort: true);
+          ended = true;
+          return const NativePrintResult(ok: false, canceled: true);
+        }
+        final pi = emitOrder[i];
+        onProgress?.call(i, emitOrder.length);
         final sz = pageSizes[pi];
         final pageRot = pi < pageRotations.length ? pageRotations[pi] : 0;
         final pageAnnots =
@@ -456,8 +549,14 @@ class ExportAndPrintService {
           password: password,
         );
         if (rendered == null) {
-          await NativeBridge.printAbort(jobId);
+          await NativeBridge.printEndStream(jobId, abort: true);
+          ended = true;
           return NativePrintResult(ok: false, error: '第 ${pi + 1} 页渲染失败');
+        }
+        if (isCancelled?.call() ?? false) {
+          await NativeBridge.printEndStream(jobId, abort: true);
+          ended = true;
+          return const NativePrintResult(ok: false, canceled: true);
         }
         final rawPath = p.join(tmpDir.path, 'page_${i + 1}.raw');
         final hdr = ByteData(8)
@@ -468,21 +567,32 @@ class ExportAndPrintService {
         await file.writeFrom(rendered.bgra);
         await file.close();
 
-        final rotSteps = ((viewRotationDeg ~/ 90) % 4 + 4) % 4;
         final wPt = rotSteps.isOdd ? sz.h : sz.w;
         final hPt = rotSteps.isOdd ? sz.w : sz.h;
-        await NativeBridge.printAddPage(
+        final pageRes = await NativeBridge.printSpoolStreamPage(
           jobId: jobId,
           rawPath: rawPath,
           widthPt: wPt,
           heightPt: hPt,
         );
-        onProgress?.call(i + 1, pagesZeroBased.length);
+        if (!pageRes.ok) {
+          await NativeBridge.printEndStream(jobId, abort: true);
+          ended = true;
+          return NativePrintResult(
+            ok: false,
+            error: pageRes.error ?? '第 ${pi + 1} 页打印失败',
+          );
+        }
+        onProgress?.call(i + 1, emitOrder.length);
       }
 
-      return await NativeBridge.printCommit(jobId);
+      await NativeBridge.printEndStream(jobId, abort: false);
+      ended = true;
+      return const NativePrintResult(ok: true);
     } catch (e) {
-      await NativeBridge.printAbort(jobId);
+      if (!ended) {
+        await NativeBridge.printEndStream(jobId, abort: true);
+      }
       return NativePrintResult(ok: false, error: '$e');
     } finally {
       await tmpDir.delete(recursive: true).catchError((_) => tmpDir);

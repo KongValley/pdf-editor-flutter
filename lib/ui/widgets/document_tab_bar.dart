@@ -123,7 +123,8 @@ class _DocumentTabBarState extends State<DocumentTabBar> {
                                       ? Icons.article_outlined
                                       : Icons.picture_as_pdf_outlined,
                               active: ctrl.isTabActive(tab.path),
-                              dirty: ctrl.isTabActive(tab.path) && ctrl.dirty,
+                              dirty: tab.dirty ||
+                                  (ctrl.isTabActive(tab.path) && ctrl.dirty),
                               onSelect: !ctrl.isBusy && !ctrl.isTabActive(tab.path)
                                   ? () => widget.onSelectTab(tab.path)
                                   : null,

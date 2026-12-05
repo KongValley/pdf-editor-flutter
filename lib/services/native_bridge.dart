@@ -24,6 +24,24 @@ class NativePrintResult {
   final String? error;
 }
 
+class NativeStreamPrintStartResult {
+  const NativeStreamPrintStartResult({
+    required this.ok,
+    this.canceled = false,
+    this.jobId,
+    this.copies = 1,
+    this.collate = false,
+    this.error,
+  });
+
+  final bool ok;
+  final bool canceled;
+  final String? jobId;
+  final int copies;
+  final bool collate;
+  final String? error;
+}
+
 class NativeBridge {
   NativeBridge._();
   static const MethodChannel _channel = MethodChannel('pdf_editor_flutter/native');
@@ -60,13 +78,70 @@ class NativeBridge {
     }
   }
 
-  static void setCloseRequestHandler(Future<bool> Function()? handler) {
+  static Future<bool> Function()? _closeHandler;
+  static void Function(List<String> paths)? _externalFilesHandler;
+  static bool _handlerRegistered = false;
+
+  static void _ensureMethodCallHandler() {
+    if (_handlerRegistered) return;
+    _handlerRegistered = true;
     _channel.setMethodCallHandler((call) async {
-      if (call.method == 'requestClose' && handler != null) {
-        return await handler();
+      if (call.method == 'requestClose' && _closeHandler != null) {
+        return await _closeHandler!();
+      }
+      if (call.method == 'openExternalFiles' &&
+          _externalFilesHandler != null) {
+        final args = call.arguments;
+        if (args is Map) {
+          final rawPaths = args['paths'];
+          if (rawPaths is List) {
+            final paths = [
+              for (final item in rawPaths)
+                if (item is String && item.isNotEmpty) item,
+            ];
+            if (paths.isNotEmpty) {
+              _externalFilesHandler!(paths);
+            }
+          }
+        }
+        return true;
       }
       return null;
     });
+  }
+
+  static void setCloseRequestHandler(Future<bool> Function()? handler) {
+    _closeHandler = handler;
+    _ensureMethodCallHandler();
+  }
+
+  static void setExternalFilesHandler(
+    void Function(List<String> paths)? handler,
+  ) {
+    _externalFilesHandler = handler;
+    _ensureMethodCallHandler();
+  }
+
+  static Future<List<String>> consumePendingExternalFiles() async {
+    try {
+      final raw = await _channel.invokeListMethod<String>(
+        'consumePendingExternalFiles',
+      );
+      return raw ?? const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Future<bool> openExternalUrl(String url) async {
+    try {
+      return await _channel.invokeMethod<bool>('openExternalUrl', {
+            'url': url,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
   }
 
   static Future<void> forceCloseWindow() async {
@@ -146,6 +221,70 @@ class NativeBridge {
       canceled: raw['canceled'] == true,
       error: raw['error'] as String?,
     );
+  }
+
+  static Future<NativeStreamPrintStartResult> printStartStream({
+    required String jobName,
+    required int pageCount,
+    double firstWidthPt = 595.28,
+    double firstHeightPt = 841.89,
+  }) async {
+    final raw = await _channel.invokeMapMethod<Object?, Object?>(
+      'printStartStream',
+      {
+        'jobName': jobName,
+        'pageCount': pageCount,
+        'firstWidthPt': firstWidthPt,
+        'firstHeightPt': firstHeightPt,
+      },
+    );
+    if (raw == null) {
+      return const NativeStreamPrintStartResult(ok: false, error: '启动打印失败');
+    }
+    return NativeStreamPrintStartResult(
+      ok: raw['ok'] == true,
+      canceled: raw['canceled'] == true,
+      jobId: raw['jobId'] as String?,
+      copies: (raw['copies'] as num?)?.toInt() ?? 1,
+      collate: raw['collate'] == true,
+      error: raw['error'] as String?,
+    );
+  }
+
+  static Future<NativePrintResult> printSpoolStreamPage({
+    required String jobId,
+    required String rawPath,
+    required double widthPt,
+    required double heightPt,
+  }) async {
+    final raw = await _channel.invokeMapMethod<Object?, Object?>(
+      'printSpoolStreamPage',
+      {
+        'jobId': jobId,
+        'rawPath': rawPath,
+        'widthPt': widthPt,
+        'heightPt': heightPt,
+      },
+    );
+    if (raw == null) {
+      return const NativePrintResult(ok: false, error: '页输出返回为空');
+    }
+    return NativePrintResult(
+      ok: raw['ok'] == true,
+      error: raw['error'] as String?,
+    );
+  }
+
+  static Future<void> printEndStream(
+    String jobId, {
+    bool abort = false,
+  }) async {
+    try {
+      await _channel.invokeMethod<bool>('printEndStream', {
+        'jobId': jobId,
+        'abort': abort,
+      });
+    } catch (_) {}
   }
 
   static Future<String?> pickSaveFile({

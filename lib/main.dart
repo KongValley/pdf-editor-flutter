@@ -13,6 +13,7 @@ import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
 
 import 'models/annotation_model.dart';
+import 'services/image_to_pdf_service.dart';
 import 'services/native_bridge.dart';
 import 'services/recent_and_log_service.dart';
 import 'state/editor_controller.dart';
@@ -36,19 +37,34 @@ import 'utils/page_range.dart';
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   await pdfrxFlutterInitialize();
-  final initialPdf = args.firstWhereOrNull(
-    (a) =>
-        (a.toLowerCase().endsWith('.pdf') ||
-            a.toLowerCase().endsWith('.ofd')) &&
-        File(a).existsSync(),
+  final initialDocs = args
+      .where(
+        (a) =>
+            (a.toLowerCase().endsWith('.pdf') ||
+                a.toLowerCase().endsWith('.ofd')) &&
+            File(a).existsSync(),
+      )
+      .toList();
+  runApp(
+    PdfEditorApp(
+      initialFilePath: initialDocs.isNotEmpty ? initialDocs.first : null,
+      initialFilePaths: initialDocs,
+      restoreSessionOnStartup: true,
+    ),
   );
-  runApp(PdfEditorApp(initialFilePath: initialPdf));
 }
 
 class PdfEditorApp extends StatefulWidget {
-  const PdfEditorApp({super.key, this.initialFilePath});
+  const PdfEditorApp({
+    super.key,
+    this.initialFilePath,
+    this.initialFilePaths = const [],
+    this.restoreSessionOnStartup = false,
+  });
 
   final String? initialFilePath;
+  final List<String> initialFilePaths;
+  final bool restoreSessionOnStartup;
 
   @override
   State<PdfEditorApp> createState() => _PdfEditorAppState();
@@ -87,6 +103,8 @@ class _PdfEditorAppState extends State<PdfEditorApp> {
           home: PdfEditorShell(
             controller: _controller,
             initialFilePath: widget.initialFilePath,
+            initialFilePaths: widget.initialFilePaths,
+            restoreSessionOnStartup: widget.restoreSessionOnStartup,
           ),
         );
       },
@@ -99,10 +117,14 @@ class PdfEditorShell extends StatefulWidget {
     super.key,
     required this.controller,
     this.initialFilePath,
+    this.initialFilePaths = const [],
+    this.restoreSessionOnStartup = false,
   });
 
   final EditorController controller;
   final String? initialFilePath;
+  final List<String> initialFilePaths;
+  final bool restoreSessionOnStartup;
 
   @override
   State<PdfEditorShell> createState() => _PdfEditorShellState();
@@ -124,6 +146,7 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     super.initState();
     HardwareKeyboard.instance.addHandler(_onGlobalKey);
     NativeBridge.setCloseRequestHandler(_handleClosePromptOnce);
+    NativeBridge.setExternalFilesHandler(_handleIncomingExternalFiles);
     _lifecycleListener = AppLifecycleListener(
       onExitRequested: () async {
         final allowExit = await _handleClosePromptOnce();
@@ -134,14 +157,58 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
         return AppExitResponse.cancel;
       },
     );
-    final initPath = widget.initialFilePath;
-    if (initPath != null) {
+    final launchPaths = <String>[
+      ...widget.initialFilePaths,
+      if (widget.initialFilePath != null &&
+          widget.initialFilePath!.isNotEmpty &&
+          !widget.initialFilePaths.contains(widget.initialFilePath))
+        widget.initialFilePath!,
+    ];
+    if (widget.restoreSessionOnStartup || launchPaths.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
-          unawaited(_openPath(initPath, skipDirtyConfirm: true));
+          unawaited(_bootstrapSessionAndExternalFiles(launchPaths));
         }
       });
     }
+  }
+
+  Future<void> _bootstrapSessionAndExternalFiles(
+    List<String> cliLaunchPaths,
+  ) async {
+    final pendingNative = await NativeBridge.consumePendingExternalFiles();
+    if (!mounted) return;
+    final externalPaths = <String>{...cliLaunchPaths, ...pendingNative}.toList();
+    if (widget.restoreSessionOnStartup) {
+      await widget.controller.initializeWorkspaceSession(
+        externalPaths: externalPaths,
+        promptPassword: (wrongPw) => showPasswordPromptDialog(
+          context,
+          wrongPassword: wrongPw,
+        ),
+      );
+    } else {
+      await widget.controller.openExternalFiles(
+        externalPaths,
+        promptPassword: (wrongPw) => showPasswordPromptDialog(
+          context,
+          wrongPassword: wrongPw,
+        ),
+      );
+    }
+  }
+
+  void _handleIncomingExternalFiles(List<String> paths) {
+    if (!mounted || paths.isEmpty) return;
+    unawaited(
+      widget.controller.openExternalFiles(
+        paths,
+        promptPassword: (wrongPw) => showPasswordPromptDialog(
+          context,
+          wrongPassword: wrongPw,
+        ),
+      ),
+    );
   }
 
   @override
@@ -149,6 +216,7 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     _workspaceFocusNode.dispose();
     _lifecycleListener.dispose();
     NativeBridge.setCloseRequestHandler(null);
+    NativeBridge.setExternalFilesHandler(null);
     HardwareKeyboard.instance.removeHandler(_onGlobalKey);
     super.dispose();
   }
@@ -169,28 +237,50 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     }
     widget.controller.flushPendingInlineEdits();
     final ctrl = widget.controller;
+    final dirtyList = ctrl.dirtySessions;
     await AppDataService.log('info', 'lifecycle', '收到窗口关闭请求', {
-      'dirty': ctrl.dirty,
+      'dirty': ctrl.anySessionDirty,
+      'dirtyTabs': dirtyList.length,
     });
     if (!mounted) {
       return true;
     }
-    if (!ctrl.dirty) {
+    if (dirtyList.isEmpty && !ctrl.dirty) {
+      await ctrl.flushPersistence();
       return true;
     }
-    final choice = await showUnsavedChangesDialog(
-      context,
-      title: '退出确认',
-      fileName: ctrl.displayFileName,
-      summary: ctrl.unsavedSummary,
-      message: '当前文档有未保存的修改，直接退出将丢失这些更改。是否在退出前保存？',
-      saveLabel: '保存并退出',
-      barrierDismissible: false,
-    );
-    if (choice == UnsavedChangesChoice.save) {
-      return await _handleSave();
+    final itemsToCheck = dirtyList.isNotEmpty
+        ? dirtyList
+        : [
+            (
+              path: ctrl.filePath ?? '',
+              title: ctrl.displayFileName,
+              summary: ctrl.unsavedSummary,
+            ),
+          ];
+    for (final item in itemsToCheck) {
+      if (!mounted) return false;
+      if (item.path.isNotEmpty && !ctrl.isTabActive(item.path)) {
+        await ctrl.switchToTab(item.path);
+      }
+      if (!mounted) return false;
+      final choice = await showUnsavedChangesDialog(
+        context,
+        title: '退出确认',
+        fileName: item.title,
+        summary: item.summary,
+        message: '文档有未保存的修改，直接退出将丢失这些更改。是否在退出前保存？',
+        saveLabel: '保存并继续',
+        barrierDismissible: false,
+      );
+      if (choice == UnsavedChangesChoice.cancel) return false;
+      if (choice == UnsavedChangesChoice.save) {
+        final saved = await _handleSave();
+        if (!saved) return false;
+      }
     }
-    return choice == UnsavedChangesChoice.discard;
+    await ctrl.flushPersistence();
+    return true;
   }
 
   EditableText? _focusedEditableText() {
@@ -260,6 +350,18 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
       return false;
     }
 
+    if (isCtrl && key == LogicalKeyboardKey.tab && !isAlt) {
+      if (!ctrl.isBusy && ctrl.effectiveTabs.length >= 2) {
+        unawaited(ctrl.cycleTab(isShift ? -1 : 1));
+        return true;
+      }
+    }
+    if (isCtrl && key == LogicalKeyboardKey.keyW && !isAlt && !isShift) {
+      if (ctrl.hasDocument && ctrl.filePath != null && !ctrl.isBusy) {
+        unawaited(_handleCloseTab(ctrl.filePath!));
+        return true;
+      }
+    }
     if (isCtrl && key == LogicalKeyboardKey.keyK && !isAlt && !isShift) {
       unawaited(_openCommandPalette());
       return true;
@@ -442,15 +544,21 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
         final mapped = switch (key) {
           LogicalKeyboardKey.keyV => EditorTool.select,
           LogicalKeyboardKey.keyH => EditorTool.highlight,
+          LogicalKeyboardKey.keyU => EditorTool.underline,
+          LogicalKeyboardKey.keyK => EditorTool.strikeout,
+          LogicalKeyboardKey.keyQ => EditorTool.squiggly,
           LogicalKeyboardKey.keyR => EditorTool.rect,
           LogicalKeyboardKey.keyO => EditorTool.ellipse,
           LogicalKeyboardKey.keyP => EditorTool.ink,
+          LogicalKeyboardKey.keyE => EditorTool.eraser,
           LogicalKeyboardKey.keyA => EditorTool.arrow,
           LogicalKeyboardKey.keyM => EditorTool.measure,
           LogicalKeyboardKey.keyT => EditorTool.text,
           LogicalKeyboardKey.keyN => EditorTool.note,
           LogicalKeyboardKey.keyS => EditorTool.stamp,
+          LogicalKeyboardKey.keyG => EditorTool.signature,
           LogicalKeyboardKey.keyI => EditorTool.image,
+          LogicalKeyboardKey.keyX => EditorTool.redact,
           _ => null,
         };
         if (mapped != null) {
@@ -470,7 +578,7 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     return ctrl.currentPage.toString();
   }
 
-  Future<bool> _confirmDiscardIfDirty() async {
+  Future<bool> _confirmDiscardIfDirty({String? promptMessage}) async {
     final ctrl = widget.controller;
     ctrl.flushPendingInlineEdits();
     if (!ctrl.dirty) return true;
@@ -481,7 +589,7 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
         title: '未保存的更改',
         fileName: ctrl.displayFileName,
         summary: ctrl.unsavedSummary,
-        message: '当前文档有未保存的批注或页面修改，切换新文档将丢失这些更改。是否先保存？',
+        message: promptMessage ?? '当前文档有未保存的批注或页面修改，继续将丢失这些更改。是否先保存？',
         saveLabel: '保存并继续',
         barrierDismissible: false,
       );
@@ -490,7 +598,6 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
       if (choice == UnsavedChangesChoice.save) {
         final saved = await _handleSave();
         if (saved) return true;
-        // 保存失败则留在确认循环中，允许用户重试或取消
       }
     }
     return !ctrl.dirty;
@@ -502,8 +609,6 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
   }) async {
     final ctrl = widget.controller;
     if (ctrl.isBusy || ctrl.loading) return false;
-    if (!skipDirtyConfirm && !await _confirmDiscardIfDirty()) return false;
-    if (!mounted || ctrl.isBusy || ctrl.loading) return false;
     return ctrl.openDocument(
       path,
       promptPassword: (wrongPw) => showPasswordPromptDialog(
@@ -514,33 +619,34 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
   }
 
   Future<void> _handleSelectTab(String path) async {
-    if (_closingDocumentTab || widget.controller.isTabActive(path)) return;
-    await _openPath(path);
+    final ctrl = widget.controller;
+    if (_closingDocumentTab || ctrl.isTabActive(path)) return;
+    final switched = await ctrl.switchToTab(path);
+    if (!switched) {
+      await _openPath(path, skipDirtyConfirm: true);
+    }
   }
 
   Future<void> _handleCloseTab(String path) async {
     final ctrl = widget.controller;
     if (_closingDocumentTab || ctrl.isBusy || ctrl.loading) return;
-    if (!ctrl.isTabActive(path)) {
-      ctrl.removeInactiveTab(path);
+    if (!ctrl.isSessionDirty(path)) {
+      await ctrl.closeTabSession(path);
       return;
     }
 
     _closingDocumentTab = true;
     try {
-      if (!await _confirmDiscardIfDirty() || !mounted) return;
-      final tabs = ctrl.effectiveTabs;
-      final index = tabs.indexWhere((tab) => ctrl.isTabActive(tab.path));
-      if (index < 0) return;
-      if (tabs.length == 1) {
-        await ctrl.closeCurrentDocument();
+      if (!ctrl.isTabActive(path)) {
+        await ctrl.switchToTab(path);
+      }
+      if (!await _confirmDiscardIfDirty(
+            promptMessage: '该标签文档有未保存的批注或页面修改，关闭标签将丢失这些更改。是否先保存？',
+          ) ||
+          !mounted) {
         return;
       }
-      final adjacent = tabs[index + 1 < tabs.length ? index + 1 : index - 1];
-      // Keep the current document intact if the neighboring file can't open.
-      if (await _openPath(adjacent.path, skipDirtyConfirm: true) && mounted) {
-        ctrl.removeInactiveTab(path);
-      }
+      await ctrl.closeTabSession(path);
     } finally {
       _closingDocumentTab = false;
     }
@@ -565,6 +671,13 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
         icon: Icons.save_outlined, shortcut: 'Ctrl+S', enabled: hasDoc, keywords: const ['save'], onExecute: _handleSave),
       CommandPaletteAction(id: 'save-as', group: '文件', label: '另存为 PDF',
         icon: Icons.save_as_outlined, shortcut: 'Ctrl+Shift+S', enabled: hasDoc && !ctrl.encrypted, keywords: const ['save as'], onExecute: _handleSaveAs),
+      CommandPaletteAction(id: 'security-decrypt', group: '文件', label: '安全权限 / 解密副本',
+        icon: Icons.security_rounded, enabled: hasDoc, keywords: const ['security', 'password', 'decrypt', 'permissions'], onExecute: _handleSecurityDecrypt),
+      CommandPaletteAction(id: 'compress-pdf', group: '文件', label: '压缩 / 优化 PDF 体积',
+        icon: Icons.compress_rounded, enabled: hasDoc && !ctrl.encrypted, keywords: const ['compress', 'optimize', 'size', 'dpi'], onExecute: _handleCompressPdf),
+      if (hasDoc && ctrl.hasPendingRedactions)
+        CommandPaletteAction(id: 'apply-redactions', group: '批注工具', label: '应用永久涂黑 (${ctrl.pendingRedactionCount})',
+          icon: Icons.block_rounded, enabled: !ctrl.encrypted, keywords: const ['redact', '涂黑', 'apply'], onExecute: _handleApplyRedactions),
       if (ctrl.isOfdSource)
         CommandPaletteAction(
           id: 'ofd-seals',
@@ -615,6 +728,17 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
           icon: Icons.content_cut_rounded, keywords: const ['extract', 'page'], onExecute: _handleExtractPagesDialog),
         CommandPaletteAction(id: 'page-split', group: '页面批处理', label: '批量拆分 PDF / OFD…',
           icon: Icons.call_split_rounded, keywords: const ['split', 'batch', 'ofd'], onExecute: () => showSplitDialog(context, ctrl)),
+        CommandPaletteAction(id: 'page-crop', group: '页面批处理', label: '裁剪页面 / 智能去白边…',
+          icon: Icons.crop_rounded, enabled: !ctrl.encrypted, keywords: const ['crop', 'margin', 'trim'], onExecute: () => showCropPagesDialog(context, ctrl)),
+        CommandPaletteAction(id: 'page-dup', group: '页面批处理', label: '复制当前/所选页',
+          icon: Icons.control_point_duplicate_rounded, enabled: !ctrl.encrypted, keywords: const ['duplicate', 'page'], onExecute: () {
+            final pages = ctrl.selectedThumbPages.isNotEmpty
+                ? (ctrl.selectedThumbPages.toList()..sort())
+                : [ctrl.currentPage - 1];
+            ctrl.duplicatePages(pages);
+          }),
+        CommandPaletteAction(id: 'page-reverse', group: '页面批处理', label: '倒序排列全部页面',
+          icon: Icons.swap_vert_rounded, enabled: !ctrl.encrypted && ctrl.pageCount >= 2, keywords: const ['reverse', 'page'], onExecute: ctrl.reverseAllPages),
         CommandPaletteAction(id: 'page-orientation', group: '页面批处理', label: '统一页面方向…',
           icon: Icons.auto_fix_high_rounded, enabled: !ctrl.encrypted, keywords: const ['orientation', 'rotate', 'ocr'], onExecute: () => showOrientationUnifyDialog(context, ctrl)),
         CommandPaletteAction(id: 'page-numbers', group: '页面批处理', label: '添加页码…',
@@ -733,9 +857,26 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
       return;
     }
 
-    if (res.exportFormat == ExportFormatChoice.pngEach) {
+    if (res.exportFormat == ExportFormatChoice.txt) {
+      final outPath = await NativeBridge.pickSaveFile(
+        dialogTitle: '提取选定页纯文本',
+        fileName: '${ctrl.fileStem}_text.txt',
+        filterLabel: '纯文本 (*.txt)',
+        ext: 'txt',
+      );
+      if (outPath == null || outPath.trim().isEmpty) return;
+      await ctrl.exportTextToFile(
+        pagesZeroBased: res.pagesZeroBased,
+        targetPath: outPath,
+      );
+      return;
+    }
+
+    if (res.exportFormat == ExportFormatChoice.pngEach ||
+        res.exportFormat == ExportFormatChoice.jpgEach) {
+      final asJpeg = res.exportFormat == ExportFormatChoice.jpgEach;
       final outDir = (await FilePicker.pickDirectory(
-        dialogTitle: '选择 PNG 输出目录',
+        dialogTitle: asJpeg ? '选择 JPG 输出目录' : '选择 PNG 输出目录',
       ))
           ?.toFilePath(windows: Platform.isWindows);
       if (outDir == null || outDir.trim().isEmpty) return;
@@ -745,6 +886,9 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
         vertical: true,
         targetPathOrDir: outDir,
         includeAnnotations: res.includeAnnotations,
+        dpi: res.dpi,
+        asJpeg: asJpeg,
+        jpegQuality: res.jpegQuality,
       );
       return;
     }
@@ -764,6 +908,7 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
       vertical: isVertical,
       targetPathOrDir: outPath,
       includeAnnotations: res.includeAnnotations,
+      dpi: res.dpi,
     );
   }
 
@@ -779,12 +924,31 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
       showIncludeAnnotations: true,
       showPrintOptions: true,
     );
-    if (res == null || res.pagesZeroBased.isEmpty) return;
-    await ctrl.printPages(
-      pagesZeroBased: res.pagesZeroBased,
-      quality: res.printQuality,
-      includeAnnotations: res.includeAnnotations,
+    if (res == null || res.pagesZeroBased.isEmpty || !mounted) return;
+    await showStreamingPrintDialog(context, ctrl, res);
+  }
+
+  Future<void> _handleSecurityDecrypt() async {
+    final ctrl = widget.controller;
+    if (!ctrl.hasDocument || !mounted) return;
+    await showSecurityDecryptDialog(context, ctrl);
+  }
+
+  Future<void> _handleCompressPdf() async {
+    final ctrl = widget.controller;
+    if (!ctrl.hasDocument || ctrl.encrypted || !mounted) return;
+    await showCompressPdfDialog(context, ctrl);
+  }
+
+  Future<void> _handleApplyRedactions() async {
+    final ctrl = widget.controller;
+    if (!ctrl.hasDocument || !ctrl.hasPendingRedactions || !mounted) return;
+    final ok = await showApplyRedactionsConfirmDialog(
+      context,
+      count: ctrl.pendingRedactionCount,
     );
+    if (!ok || !mounted) return;
+    await ctrl.applyPendingRedactions();
   }
 
   Future<void> _handleDeletePagesDialog({String? initialRange}) async {
@@ -840,6 +1004,10 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     if (!ctrl.hasDocument || pageZeroBased < 0 || pageZeroBased >= ctrl.pageCount) {
       return;
     }
+    final selectedText = annotId == null
+        ? await _workspaceKey.currentState?.getSelectedDocumentText()
+        : null;
+    if (!mounted) return;
     final overlay =
         Overlay.of(context).context.findRenderObject() as RenderBox?;
     if (overlay == null) return;
@@ -848,8 +1016,79 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
         ? null
         : ctrl.annotations.firstWhereOrNull((a) => a.id == annotId);
     final isMulti = ctrl.selectedIds.length > 1;
+    final hasTextSelection =
+        annot == null && selectedText != null && selectedText.isNotEmpty;
 
     final items = <PopupMenuEntry<String>>[
+      if (hasTextSelection) ...[
+        const PopupMenuItem(
+          value: 'sel_copy',
+          height: 36,
+          child: DesktopMenuItemRow(
+            icon: Icons.copy_rounded,
+            label: '复制选中文本',
+            shortcut: 'Ctrl+C',
+          ),
+        ),
+        const PopupMenuItem(
+          value: 'sel_highlight',
+          height: 36,
+          child: DesktopMenuItemRow(
+            icon: Icons.highlight_rounded,
+            label: '高亮选中文本',
+          ),
+        ),
+        const PopupMenuItem(
+          value: 'sel_underline',
+          height: 36,
+          child: DesktopMenuItemRow(
+            icon: Icons.format_underlined_rounded,
+            label: '下划线标记',
+          ),
+        ),
+        const PopupMenuItem(
+          value: 'sel_strikeout',
+          height: 36,
+          child: DesktopMenuItemRow(
+            icon: Icons.strikethrough_s_rounded,
+            label: '删除线标记',
+          ),
+        ),
+        const PopupMenuItem(
+          value: 'sel_squiggly',
+          height: 36,
+          child: DesktopMenuItemRow(
+            icon: Icons.waves_rounded,
+            label: '波浪线标记',
+          ),
+        ),
+        const PopupMenuItem(
+          value: 'sel_redact',
+          height: 36,
+          child: DesktopMenuItemRow(
+            icon: Icons.block_rounded,
+            label: '标记选区待涂黑',
+            danger: true,
+          ),
+        ),
+        const PopupMenuItem(
+          value: 'sel_note',
+          height: 36,
+          child: DesktopMenuItemRow(
+            icon: Icons.sticky_note_2_outlined,
+            label: '为此段添加便签',
+          ),
+        ),
+        const PopupMenuItem(
+          value: 'sel_search',
+          height: 36,
+          child: DesktopMenuItemRow(
+            icon: Icons.search_rounded,
+            label: '在文档中搜索选中词',
+          ),
+        ),
+        const PopupMenuDivider(height: 9),
+      ],
       if (annot != null) ...[
         if (annot.kind == AnnotationKind.text && !annot.locked)
           const PopupMenuItem(
@@ -917,6 +1156,17 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
             danger: true,
           ),
         ),
+        if (annot.kind == AnnotationKind.redact && !ctrl.encrypted)
+          PopupMenuItem(
+            value: 'apply_redactions',
+            enabled: !ctrl.isBusy,
+            height: 36,
+            child: DesktopMenuItemRow(
+              icon: Icons.block_rounded,
+              label: '应用永久涂黑 (${ctrl.pendingRedactionCount})',
+              danger: true,
+            ),
+          ),
         const PopupMenuDivider(height: 9),
       ],
       PopupMenuItem(
@@ -1003,6 +1253,44 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     if (selected == null || !mounted) return;
 
     switch (selected) {
+      case 'sel_copy':
+        await _workspaceKey.currentState?.copySelectedDocumentText();
+        break;
+      case 'sel_highlight':
+        await _workspaceKey.currentState
+            ?.annotateSelectedDocumentText(AnnotationKind.highlight);
+        break;
+      case 'sel_underline':
+        await _workspaceKey.currentState
+            ?.annotateSelectedDocumentText(AnnotationKind.underline);
+        break;
+      case 'sel_strikeout':
+        await _workspaceKey.currentState
+            ?.annotateSelectedDocumentText(AnnotationKind.strikeout);
+        break;
+      case 'sel_squiggly':
+        await _workspaceKey.currentState
+            ?.annotateSelectedDocumentText(AnnotationKind.squiggly);
+        break;
+      case 'sel_redact':
+        await _workspaceKey.currentState
+            ?.annotateSelectedDocumentText(AnnotationKind.redact);
+        break;
+      case 'sel_note':
+        await _workspaceKey.currentState?.addNoteAtSelectedText();
+        break;
+      case 'sel_search':
+        if (selectedText != null && selectedText.isNotEmpty) {
+          final query = selectedText.length > 80
+              ? selectedText.substring(0, 80)
+              : selectedText;
+          ctrl.openOrFocusSearch();
+          ctrl.updateSearchQuery(query);
+        }
+        break;
+      case 'apply_redactions':
+        await _handleApplyRedactions();
+        break;
       case 'annot_edit_text':
         if (annot != null) ctrl.startEditingText(annot.id);
         break;
@@ -1094,16 +1382,18 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
       return;
     }
 
-    final imgPaths = paths.where((s) {
-      final ext = p.extension(s).toLowerCase();
-      return ext == '.png' || ext == '.jpg' || ext == '.jpeg';
-    }).toList();
+    final imgExts = {
+      for (final e in ImageToPdfService.supportedExtensions) '.${e.toLowerCase()}',
+    };
+    final imgPaths = paths
+        .where((s) => imgExts.contains(p.extension(s).toLowerCase()))
+        .toList();
     if (imgPaths.isNotEmpty) {
       await _handleImageToPdf(initialPaths: imgPaths);
       return;
     }
 
-    widget.controller.showToast('仅支持拖入 PDF/OFD 或 PNG/JPG 图片', isError: true);
+    widget.controller.showToast('仅支持拖入 PDF/OFD 或常见图片文件', isError: true);
   }
 
   @override
@@ -1166,6 +1456,7 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
                 onPageNumberDialog: () => showPageNumberDialog(context, ctrl),
                 onWatermarkDialog: () => showWatermarkDialog(context, ctrl),
                 onMergeDialog: () => _handleMergePdf(),
+                onCropDialog: () => showCropPagesDialog(context, ctrl),
                 onPageContextMenu: (pageZeroBased, pos) => _showContextMenu(
                   pageZeroBased: pageZeroBased,
                   globalPos: pos,
@@ -1217,6 +1508,9 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
                           onPrintDialog: _handlePrintDialog,
                           onAbout: () => showAboutSelfCheckDialog(context, ctrl),
                           onOpenCommandPalette: _openCommandPalette,
+                          onSecurityDecrypt: _handleSecurityDecrypt,
+                          onCompressPdf: _handleCompressPdf,
+                          onApplyRedactions: _handleApplyRedactions,
                         ),
                       ),
                       Expanded(
@@ -1285,7 +1579,11 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
                                                             alignment: Alignment.topLeft,
                                                             child: FocusTraversalOrder(
                                                               order: const NumericFocusOrder(3),
-                                                              child: ToolContextStrip(controller: ctrl),
+                                                              child: ToolContextStrip(
+                                                                controller: ctrl,
+                                                                onApplyRedactions:
+                                                                    _handleApplyRedactions,
+                                                              ),
                                                             ),
                                                           ),
                                                         ),
