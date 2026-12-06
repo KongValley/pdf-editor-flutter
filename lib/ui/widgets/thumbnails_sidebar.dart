@@ -23,6 +23,7 @@ class ThumbnailsSidebar extends StatefulWidget {
     this.onCropDialog,
     this.width = WorkspaceLayoutSpec.dockedLeftWidth,
     this.compact = false,
+    this.previewHeight,
     this.isOverlay = false,
     this.onClose,
   });
@@ -40,6 +41,7 @@ class ThumbnailsSidebar extends StatefulWidget {
   final VoidCallback? onCropDialog;
   final double width;
   final bool compact;
+  final double? previewHeight;
   final bool isOverlay;
   final VoidCallback? onClose;
 
@@ -51,8 +53,9 @@ class _ThumbnailsSidebarState extends State<ThumbnailsSidebar> {
   static const double _kTileBottomGap = 8.0;
   static const double _kListTopPadding = 8.0;
 
-  double get _tileOuterHeight => widget.compact ? 148.0 : 194.0;
-  double get _previewHeight => widget.compact ? 100.0 : 146.0;
+  double get _previewHeight =>
+      widget.previewHeight ?? (widget.compact ? 100.0 : 146.0);
+  double get _tileOuterHeight => _previewHeight + 48.0;
   double get _tileExtent => _tileOuterHeight + _kTileBottomGap;
 
   final ScrollController _scrollCtrl = ScrollController();
@@ -568,23 +571,20 @@ class _ThumbnailsSidebarState extends State<ThumbnailsSidebar> {
                                 controller.currentPage == index + 1;
                             final isChecked =
                                 controller.selectedThumbPages.contains(index);
-                            return ReorderableDragStartListener(
+                            return _ThumbTile(
                               key: ValueKey('thumb_item_$index'),
-                              index: index,
-                              enabled: !encrypted && !busy,
-                              child: _ThumbTile(
-                                document: doc,
-                                pageIndex: index,
-                                outerHeight: _tileOuterHeight,
-                                previewHeight: _previewHeight,
-                                isCurrent: isCurrent,
-                                isChecked: isChecked,
-                                onTap: () => controller.jumpToPage(index + 1),
-                                onToggleCheck: () =>
-                                    controller.toggleThumbSelection(index),
-                                onSecondaryTap: (pos) =>
-                                    widget.onPageContextMenu(index, pos),
-                              ),
+                              document: doc,
+                              pageIndex: index,
+                              outerHeight: _tileOuterHeight,
+                              previewHeight: _previewHeight,
+                              isCurrent: isCurrent,
+                              isChecked: isChecked,
+                              canReorder: !encrypted && !busy,
+                              onTap: () => controller.jumpToPage(index + 1),
+                              onToggleCheck: () =>
+                                  controller.toggleThumbSelection(index),
+                              onSecondaryTap: (pos) =>
+                                  widget.onPageContextMenu(index, pos),
                             );
                           },
                         );
@@ -648,12 +648,14 @@ class _CompactPageAction extends StatelessWidget {
 
 class _ThumbTile extends StatelessWidget {
   const _ThumbTile({
+    super.key,
     required this.document,
     required this.pageIndex,
     required this.outerHeight,
     required this.previewHeight,
     required this.isCurrent,
     required this.isChecked,
+    required this.canReorder,
     required this.onTap,
     required this.onToggleCheck,
     required this.onSecondaryTap,
@@ -665,6 +667,7 @@ class _ThumbTile extends StatelessWidget {
   final double previewHeight;
   final bool isCurrent;
   final bool isChecked;
+  final bool canReorder;
   final VoidCallback onTap;
   final VoidCallback onToggleCheck;
   final void Function(Offset globalPos) onSecondaryTap;
@@ -733,7 +736,7 @@ class _ThumbTile extends StatelessWidget {
                           child: PdfPageView(
                             document: document,
                             pageNumber: pageIndex + 1,
-                            maximumDpi: 96,
+                            maximumDpi: previewHeight >= 180 ? 150 : 96,
                           ),
                         ),
                       ),
@@ -775,13 +778,37 @@ class _ThumbTile extends StatelessWidget {
                             ),
                           ),
                           const Spacer(),
-                          SizedBox(
-                            width: 30,
-                            child: Center(
-                              child: Icon(
-                                Icons.drag_indicator_rounded,
-                                size: 15,
-                                color: c.mutedText.withValues(alpha: 0.65),
+                          ReorderableDragStartListener(
+                            key: ValueKey('thumb_drag_handle_$pageIndex'),
+                            index: pageIndex,
+                            enabled: canReorder,
+                            child: MouseRegion(
+                              cursor: canReorder
+                                  ? SystemMouseCursors.grab
+                                  : SystemMouseCursors.basic,
+                              child: Tooltip(
+                                message: canReorder
+                                    ? '按住此手柄拖动调整页序'
+                                    : '加密或操作进行中不可拖动',
+                                child: Container(
+                                  width: 40,
+                                  height: 30,
+                                  decoration: BoxDecoration(
+                                    color: canReorder
+                                        ? c.hoverFill.withValues(alpha: 0.72)
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Center(
+                                    child: Icon(
+                                      Icons.drag_indicator_rounded,
+                                      size: 17,
+                                      color: canReorder
+                                          ? c.mutedText
+                                          : c.mutedText.withValues(alpha: 0.35),
+                                    ),
+                                  ),
+                                ),
                               ),
                             ),
                           ),

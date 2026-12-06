@@ -3,6 +3,7 @@ import 'package:path/path.dart' as p;
 
 import '../../state/editor_controller.dart';
 import '../theme/app_theme.dart';
+import 'app_brand_logo.dart';
 import 'hover_feedback.dart';
 
 class DocumentTabBar extends StatefulWidget {
@@ -80,7 +81,10 @@ class _DocumentTabBarState extends State<DocumentTabBar> {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(Icons.picture_as_pdf_rounded, size: 17, color: c.accent),
+                        const AppBrandLogo(
+                          size: 19,
+                          borderRadius: BorderRadius.all(Radius.circular(4.5)),
+                        ),
                         if (constraints.maxWidth + 16 >= 960) ...[
                           const SizedBox(width: 6),
                           Text(

@@ -113,19 +113,128 @@ class SystemFontsService {
     }
   }
 
-  /// 查找默认可用中文字体（优先黑体/楷体/微软雅黑/宋体）
-  static String? findDefaultCjkFontPath() {
-    final windir = Platform.environment['WINDIR'] ?? r'C:\Windows';
-    final candidates = [
-      p.join(windir, 'Fonts', 'simhei.ttf'),
-      p.join(windir, 'Fonts', 'simkai.ttf'),
-      p.join(windir, 'Fonts', 'msyh.ttc'),
-      p.join(windir, 'Fonts', 'simsun.ttc'),
+  static const List<String> _androidFontDirs = [
+    '/system/fonts',
+    '/product/fonts',
+    '/system/product/fonts',
+    '/vendor/fonts',
+    '/data/fonts',
+  ];
+
+  /// 平台字体搜索目录列表
+  static List<String> platformFontDirs() {
+    if (Platform.isWindows) {
+      final winFontsDir =
+          p.join(Platform.environment['WINDIR'] ?? r'C:\Windows', 'Fonts');
+      return <String>[
+        winFontsDir,
+        if (Platform.environment['LOCALAPPDATA'] != null)
+          p.join(
+            Platform.environment['LOCALAPPDATA']!,
+            'Microsoft',
+            'Windows',
+            'Fonts',
+          ),
+      ];
+    }
+    if (Platform.isAndroid) {
+      return _androidFontDirs;
+    }
+    return const [
+      '/usr/share/fonts',
+      '/usr/local/share/fonts',
+      '/System/Library/Fonts',
+      '/Library/Fonts',
     ];
-    for (final candidate in candidates) {
-      try {
-        if (File(candidate).existsSync()) return candidate;
-      } catch (_) {}
+  }
+
+  /// 查找默认可用中文字体（Windows 优先黑体/楷体/雅黑/宋体；Android 优先系统 CJK 字体）
+  static String? findDefaultCjkFontPath() {
+    if (Platform.isWindows) {
+      final windir = Platform.environment['WINDIR'] ?? r'C:\Windows';
+      final candidates = [
+        p.join(windir, 'Fonts', 'simhei.ttf'),
+        p.join(windir, 'Fonts', 'simkai.ttf'),
+        p.join(windir, 'Fonts', 'msyh.ttc'),
+        p.join(windir, 'Fonts', 'simsun.ttc'),
+      ];
+      for (final candidate in candidates) {
+        try {
+          if (File(candidate).existsSync()) return candidate;
+        } catch (_) {}
+      }
+      return null;
+    }
+
+    if (Platform.isAndroid) {
+      // 优先挑选 TrueType 轮廓 (.ttf) 的全量中文字体（MiSansVF / DroidSansFallback 等），
+      // 避免优先选中仅含 CFF 轮廓的 .ttc 导致 package:pdf / OFD 文本子集嵌入失效。
+      const preferredNames = [
+        'DroidSansFallback.ttf',
+        'MiSansVF.ttf',
+        'MiSans-Regular.ttf',
+        'MiSansC_3.005.ttf',
+        'HarmonyOS_Sans_SC_Regular.ttf',
+        'HarmonyOS_Sans_SC.ttf',
+        'OPPOSans-Regular.ttf',
+        'NotoSansSC-Regular.ttf',
+        'NotoSerifSC-Regular.ttf',
+        'NotoSansCJK-Regular.ttc',
+        'NotoSerifCJK-Regular.ttc',
+        'SourceHanSansSC-Regular.otf',
+        'NotoSansSC-Regular.otf',
+      ];
+      for (final name in preferredNames) {
+        for (final dir in _androidFontDirs) {
+          final path = p.join(dir, name);
+          try {
+            if (File(path).existsSync()) return path;
+          } catch (_) {}
+        }
+      }
+      String? fallbackOther;
+      for (final dirPath in _androidFontDirs) {
+        final dir = Directory(dirPath);
+        if (!dir.existsSync()) continue;
+        try {
+          for (final entity in dir.listSync(followLinks: true)) {
+            if (entity is! File) continue;
+            final lower = p.basename(entity.path).toLowerCase();
+            final ext = p.extension(lower);
+            if (ext != '.ttf' && ext != '.ttc' && ext != '.otf') continue;
+            final isNonCjkScript = lower.contains('arabic') ||
+                lower.contains('bengali') ||
+                lower.contains('devanagari') ||
+                lower.contains('gujarati') ||
+                lower.contains('gurmukhi') ||
+                lower.contains('japanese') ||
+                lower.contains('kannada') ||
+                lower.contains('khmer') ||
+                lower.contains('korean') ||
+                lower.contains('lao') ||
+                lower.contains('latin') ||
+                lower.contains('malayalam') ||
+                lower.contains('myanmar') ||
+                lower.contains('odia') ||
+                lower.contains('tamil') ||
+                lower.contains('telugu') ||
+                lower.contains('thai') ||
+                lower.contains('tibetan');
+            if (isNonCjkScript) continue;
+            final looksCjk = lower.contains('cjk') ||
+                lower.contains('hans') ||
+                lower.contains('fallback') ||
+                lower.contains('harmony') ||
+                lower == 'misansvf.ttf' ||
+                lower.contains('sanssc') ||
+                lower.contains('serifsc');
+            if (!looksCjk) continue;
+            if (ext == '.ttf') return entity.path;
+            fallbackOther ??= entity.path;
+          }
+        } catch (_) {}
+      }
+      return fallbackOther;
     }
     return null;
   }
@@ -539,18 +648,7 @@ class SystemFontsService {
   }
 
   static List<SystemFontInfo> _scanFontsSync(void _) {
-    final winFontsDir =
-        p.join(Platform.environment['WINDIR'] ?? r'C:\Windows', 'Fonts');
-    final dirs = <String>[
-      winFontsDir,
-      if (Platform.environment['LOCALAPPDATA'] != null)
-        p.join(
-          Platform.environment['LOCALAPPDATA']!,
-          'Microsoft',
-          'Windows',
-          'Fonts',
-        ),
-    ];
+    final dirs = platformFontDirs();
     final files = <String>[];
     final seenPaths = <String>{};
     for (final dirPath in dirs) {
@@ -568,10 +666,14 @@ class SystemFontsService {
         }
       } catch (_) {}
     }
-    for (final regPath in _collectRegistryFontPaths(winFontsDir)) {
-      final norm = _normalizeKey(regPath);
-      if (seenPaths.add(norm)) {
-        files.add(regPath);
+    if (Platform.isWindows) {
+      final winFontsDir =
+          p.join(Platform.environment['WINDIR'] ?? r'C:\Windows', 'Fonts');
+      for (final regPath in _collectRegistryFontPaths(winFontsDir)) {
+        final norm = _normalizeKey(regPath);
+        if (seenPaths.add(norm)) {
+          files.add(regPath);
+        }
       }
     }
 

@@ -13,6 +13,7 @@ import 'package:pdfrx_engine/pdfrx_engine.dart' show PdfrxEntryFunctions;
 import '../models/annotation_model.dart';
 import '../models/document_models.dart';
 import '../utils/page_range.dart';
+import 'pdf_font_fallback_service.dart';
 import 'recent_and_log_service.dart';
 import 'system_fonts_service.dart';
 
@@ -3297,7 +3298,8 @@ class PdfEngineService {
     bool includePdfAnnotations = true,
     bool skipPdEditorAnnots = false,
     String? password,
-  }) {
+  }) async {
+    await PdfFontFallbackService.ensurePrewarmed();
     return PdfrxEntryFunctions.instance.compute(
       (msg) => _renderPageBgraSync(msg),
       (

@@ -304,4 +304,103 @@ class NativeBridge {
       return null;
     }
   }
+
+  /// Android SAF 保存：将写入本地暂存路径的文件提交同步到用户选定的 content:// 目标；
+  /// 在非 SAF 路径或桌面端无害返回 true。
+  static Future<bool> commitExportedFile(String path) async {
+    try {
+      return await _channel.invokeMethod<bool>('commitExportedFile', {
+            'path': path,
+          }) ??
+          true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// Android SAF 目录选择：返回本地暂存目录路径并与 content:// tree URI 绑定。
+  static Future<String?> pickSaveDirectory() async {
+    try {
+      return await _channel.invokeMethod<String>('pickSaveDirectory');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Android SAF 目录提交：将暂存目录内生成的全部文件写入用户选定的 content:// tree 目录。
+  static Future<bool> commitExportedDirectory(String dirPath) async {
+    try {
+      return await _channel.invokeMethod<bool>('commitExportedDirectory', {
+            'dirPath': dirPath,
+          }) ??
+          true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// 使用系统分享面板分享单个文件（Android 通过 FileProvider 安全授权）。
+  static Future<bool> shareFile(
+    String path, {
+    String? mimeType,
+    String? subject,
+  }) async {
+    try {
+      return await _channel.invokeMethod<bool>('shareFile', {
+            'path': path,
+            'mimeType': ?mimeType,
+            'subject': ?subject,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 使用系统分享面板分享多个文件。
+  static Future<bool> shareFiles(
+    List<String> paths, {
+    String? mimeType,
+    String? subject,
+  }) async {
+    if (paths.isEmpty) return false;
+    try {
+      return await _channel.invokeMethod<bool>('shareFiles', {
+            'paths': paths,
+            'mimeType': ?mimeType,
+            'subject': ?subject,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 调用 Android PrintManager 直接打印准备好的 PDF 文件。
+  static Future<NativePrintResult> printPdfFile({
+    required String filePath,
+    required String jobName,
+    int pageCount = 0,
+  }) async {
+    try {
+      final raw = await _channel.invokeMapMethod<Object?, Object?>(
+        'printPdfFile',
+        {
+          'filePath': filePath,
+          'jobName': jobName,
+          if (pageCount > 0) 'pageCount': pageCount,
+        },
+      );
+      if (raw == null) {
+        return const NativePrintResult(ok: false, error: '系统打印响应为空');
+      }
+      return NativePrintResult(
+        ok: raw['ok'] == true,
+        canceled: raw['canceled'] == true,
+        error: raw['error'] as String?,
+      );
+    } catch (e) {
+      return NativePrintResult(ok: false, error: '调用系统打印失败：$e');
+    }
+  }
 }

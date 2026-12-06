@@ -42,6 +42,7 @@ class DesktopDialogHeader extends StatelessWidget {
     this.subtitle,
     this.iconColor,
     this.iconBackground,
+    this.leading,
     this.onClose,
   });
 
@@ -50,6 +51,7 @@ class DesktopDialogHeader extends StatelessWidget {
   final String? subtitle;
   final Color? iconColor;
   final Color? iconBackground;
+  final Widget? leading;
   final VoidCallback? onClose;
 
   @override
@@ -60,15 +62,16 @@ class DesktopDialogHeader extends StatelessWidget {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        Container(
-          width: 36,
-          height: 36,
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(AppTheme.controlRadius),
-          ),
-          child: Icon(icon, size: 19, color: fg),
-        ),
+        leading ??
+            Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                color: bg,
+                borderRadius: BorderRadius.circular(AppTheme.controlRadius),
+              ),
+              child: Icon(icon, size: 19, color: fg),
+            ),
         const SizedBox(width: 12),
         Expanded(
           child: Column(

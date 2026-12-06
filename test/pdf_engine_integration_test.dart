@@ -784,6 +784,87 @@ void main() {
     expect(scrollableState.position.pixels, greaterThan(1000.0));
   });
 
+  testWidgets('ThumbnailsSidebar scrolls cleanly without accidental drag reorder',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final doc = pw.Document();
+    for (var i = 0; i < 8; i++) {
+      doc.addPage(
+        pw.Page(
+          build: (_) => pw.Center(child: pw.Text('Scroll Page ${i + 1}')),
+        ),
+      );
+    }
+    final multiPath = p.join(tempDir.path, 'eight_scroll_pages.pdf');
+    final bytes = await tester.runAsync(() => doc.save());
+    File(multiPath).writeAsBytesSync(bytes!);
+
+    final ctrl = EditorController();
+    addTearDown(ctrl.dispose);
+    final opened = await tester.runAsync(() => ctrl.openDocument(multiPath));
+    expect(opened, isTrue);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.build(false),
+        home: Scaffold(
+          body: ThumbnailsSidebar(
+            controller: ctrl,
+            width: 390,
+            compact: false,
+            previewHeight: 220,
+            isOverlay: true,
+            onDeleteDialog: () {},
+            onExtractDialog: () {},
+            onSplitDialog: () {},
+            onExportDialog: () {},
+            onOrientationDialog: () {},
+            onPageNumberDialog: () {},
+            onWatermarkDialog: () {},
+            onMergeDialog: () {},
+            onPageContextMenu: (_, _) {},
+          ),
+        ),
+      ),
+    );
+
+    for (var i = 0; i < 40; i++) {
+      if (find.byType(ReorderableListView).evaluate().isNotEmpty) break;
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+    }
+    expect(find.byType(ReorderableListView), findsOneWidget);
+    expect(find.byKey(const ValueKey('thumb_drag_handle_0')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('thumb_item_0')),
+      isNot(isA<ReorderableDragStartListener>()),
+    );
+
+    final scrollableState = tester.state<ScrollableState>(
+      find.descendant(
+        of: find.byType(ThumbnailsSidebar),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    expect(scrollableState.position.pixels, equals(0.0));
+
+    // Dragging vertically on the card body scrolls the list without reordering
+    await tester.drag(
+      find.byKey(const ValueKey('thumb_item_1')),
+      const Offset(0, -180),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(scrollableState.position.pixels, greaterThan(80.0));
+    expect(ctrl.dirty, isFalse);
+  });
+
   testWidgets('showMergeDialog works without an open document and opens merged PDF',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(1280, 800);

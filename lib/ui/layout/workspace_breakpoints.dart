@@ -36,6 +36,7 @@ class WorkspaceLayoutSpec {
   static const double wideBreakpoint = 1440;
   static const double standardBreakpoint = 1200;
   static const double narrowBreakpoint = 1024;
+  static const double mobileBreakpoint = 720;
   static const double compactHeightBreakpoint = 700;
 
   static const double dockedLeftWidth = 256;
@@ -45,6 +46,7 @@ class WorkspaceLayoutSpec {
 
   bool get leftIsOverlay => leftMode == PanelPresentation.overlay;
   bool get rightIsOverlay => rightMode == PanelPresentation.overlay;
+  bool get isMobile => width < mobileBreakpoint;
 
   static WorkspaceLayoutSpec fromSize(Size size) {
     final w = size.width;

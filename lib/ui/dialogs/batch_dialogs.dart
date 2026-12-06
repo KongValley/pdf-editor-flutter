@@ -11,6 +11,7 @@ import '../../models/document_models.dart';
 import '../../services/image_to_pdf_service.dart';
 import '../../services/native_bridge.dart';
 import '../../services/pdf_engine_service.dart';
+import '../../services/platform_file_service.dart';
 import '../../services/ofd/ofd_to_pdf_bridge.dart';
 import '../../state/editor_controller.dart';
 import '../../utils/page_range.dart';
@@ -98,7 +99,9 @@ Future<void> showMergeDialog(
   final outNameCtrl = TextEditingController(
     text: hasCurrent ? '${controller.fileStem}-合并.pdf' : '合并文档.pdf',
   );
-  var outputDir = hasCurrent ? p.dirname(controller.filePath!) : '';
+  var outputDir = Platform.isAndroid
+      ? await PlatformFileService.ensureDefaultExportDir()
+      : (hasCurrent ? p.dirname(controller.filePath!) : '');
   var userPickedDir = false;
   var userEditedOutName = false;
   var openFolderAfter = true;
@@ -180,6 +183,7 @@ Future<void> showMergeDialog(
       await addPdfPath(path);
       if (!context.mounted) return;
     }
+    if (!context.mounted) return;
 
     await showDialog<void>(
       context: context,
@@ -478,9 +482,10 @@ Future<void> showMergeDialog(
                                 TextButton(
                                   onPressed: () async {
                                     final dir =
-                                        (await FilePicker.pickDirectory())
-                                            ?.toFilePath(
-                                                windows: Platform.isWindows);
+                                        await PlatformFileService
+                                            .pickExportDirectory(
+                                      dialogTitle: '选择输出目录',
+                                    );
                                     if (dir != null && ctx.mounted) {
                                       setState(() {
                                         userPickedDir = true;
@@ -671,7 +676,10 @@ Future<void> showSplitDialog(
     }
   }
 
-  var outputDir = p.dirname(controller.filePath!);
+  var outputDir = Platform.isAndroid
+      ? await PlatformFileService.ensureDefaultExportDir()
+      : p.dirname(controller.filePath!);
+  if (!context.mounted) return;
   var includeAnnotations = true;
   var openFolderAfter = true;
 
@@ -1098,9 +1106,10 @@ Future<void> showSplitDialog(
                                 TextButton(
                                   onPressed: () async {
                                     final dir =
-                                        (await FilePicker.pickDirectory())
-                                            ?.toFilePath(
-                                                windows: Platform.isWindows);
+                                        await PlatformFileService
+                                            .pickExportDirectory(
+                                      dialogTitle: '选择输出目录',
+                                    );
                                     if (dir != null && ctx.mounted) {
                                       setState(() => outputDir = dir);
                                     }
@@ -1200,10 +1209,14 @@ Future<void> showSplitDialog(
                                   isCancelled: () => cancelled,
                                 );
                                 if (ctx.mounted) Navigator.of(ctx).pop();
+                                await PlatformFileService.commitSavedDirectory(
+                                    outputDir);
                                 final firstOut = outcomes
                                     .expand((o) => o.outputs)
                                     .firstOrNull;
-                                if (openFolderAfter && firstOut != null) {
+                                if (!Platform.isAndroid &&
+                                    openFolderAfter &&
+                                    firstOut != null) {
                                   await NativeBridge.openFolder(firstOut,
                                       select: true);
                                 }

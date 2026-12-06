@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
@@ -13,6 +14,7 @@ import '../../models/annotation_model.dart';
 import '../../rendering/annotation_painter.dart';
 import '../../services/image_to_pdf_service.dart';
 import '../../services/native_bridge.dart';
+import '../../services/pdf_font_fallback_service.dart';
 import '../../state/editor_controller.dart';
 import '../../utils/page_range.dart';
 import '../dialogs/editor_dialogs.dart' show DialogControllersHost;
@@ -509,6 +511,7 @@ class PdfWorkspaceViewState extends State<PdfWorkspaceView> {
                         'viewer_${ctrl.activeRenderPath}_${ctrl.viewerRevision}',
                       ),
                       controller: ctrl.viewerController,
+                      fontManager: PdfFontFallbackService.fontManager,
                       initialPageNumber: ctrl.currentPage,
                       passwordProvider: () => ctrl.password,
                       params: PdfViewerParams(
@@ -706,10 +709,14 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
   Rect? _marqueeRectScreen;
   bool _eraserDidMutate = false;
 
-  // Double-tap tracking
+  // Double-tap & touch interaction tracking
   int _lastTapMs = 0;
   String? _lastTapId;
   MouseCursor _hoverCursor = MouseCursor.defer;
+  final Set<int> _downPointers = <int>{};
+  bool _lastPointerIsTouch = false;
+  Timer? _touchLongPressTimer;
+  bool _touchLongPressFired = false;
 
   // Inline text editor
   final TextEditingController _inlineTextCtrl = TextEditingController();
@@ -734,12 +741,20 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
 
   @override
   void dispose() {
+    _cancelTouchLongPress();
     widget.controller.unregisterInlineCommitHook(_commitInlineText);
     _inlineFocus.removeListener(_onInlineFocusChange);
     _inlineFocus.dispose();
     _inlineTextCtrl.dispose();
     super.dispose();
   }
+
+  void _cancelTouchLongPress() {
+    _touchLongPressTimer?.cancel();
+    _touchLongPressTimer = null;
+  }
+
+  bool get _useTouchTolerance => Platform.isAndroid || _lastPointerIsTouch;
 
   PdfScreenTransform _buildTransform() {
     final rotIndex = widget.page.rotation.index;
@@ -811,7 +826,7 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
         single.page != widget.page.pageNumber - 1) {
       return ResizeHandle.none;
     }
-    const tol = 8.5;
+    final tol = _useTouchTolerance ? 16.0 : 8.5;
     for (final h in handlesForAnnotation(single, transform)) {
       if ((h.center - localPos).distance <= tol) {
         return h.handle;
@@ -825,7 +840,7 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
     PdfScreenTransform transform,
     List<PdfAnnotationItem> pageAnnots,
   ) {
-    const margin = 6.5;
+    final margin = _useTouchTolerance ? 13.0 : 6.5;
     for (var i = pageAnnots.length - 1; i >= 0; i--) {
       final ann = pageAnnots[i];
       switch (ann.kind) {
@@ -1052,7 +1067,23 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
       return;
     }
 
-    if ((event.buttons & kPrimaryButton) == 0) return;
+    final isTouchLike = event.kind == PointerDeviceKind.touch ||
+        event.kind == PointerDeviceKind.stylus;
+    _lastPointerIsTouch = isTouchLike;
+    if (!isTouchLike && (event.buttons & kPrimaryButton) == 0) return;
+
+    _downPointers.add(event.pointer);
+    if (_downPointers.length > 1) {
+      _cancelTouchLongPress();
+      if (_mode == _ActiveGestureMode.eraser) {
+        ctrl.discardAnnotBatch();
+      }
+      _resetGestureState();
+      return;
+    }
+
+    _touchLongPressFired = false;
+    _cancelTouchLongPress();
     widget.pointerLatch.consumedByOverlay = true;
 
     // If editing an inline text box on this or another page and clicked away, commit first
@@ -1130,6 +1161,18 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
             _downPdf = transform.screenToPdf(localPos);
           });
         }
+        if (isTouchLike) {
+          final pageZeroBased = widget.page.pageNumber - 1;
+          final hitId = hit.id;
+          final globalPos = event.position;
+          _touchLongPressTimer = Timer(const Duration(milliseconds: 480), () {
+            if (!mounted || _downPointers.length != 1) return;
+            _touchLongPressFired = true;
+            _resetGestureState();
+            unawaited(HapticFeedback.mediumImpact());
+            widget.onContextMenu(pageZeroBased, globalPos, hitId);
+          });
+        }
         return;
       }
       return;
@@ -1186,7 +1229,11 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
   }
 
   void _onPointerMove(PointerMoveEvent event) {
-    if (_mode == _ActiveGestureMode.none) return;
+    if (_downLocal != null &&
+        (event.localPosition - _downLocal!).distance > 8.0) {
+      _cancelTouchLongPress();
+    }
+    if (_downPointers.length > 1 || _mode == _ActiveGestureMode.none) return;
     final localPos = event.localPosition;
     final transform = _buildTransform();
     final curPdf = _clampPdfPoint(transform.screenToPdf(localPos), transform);
@@ -1264,6 +1311,13 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
   }
 
   void _onPointerUp(PointerUpEvent event) {
+    _cancelTouchLongPress();
+    _downPointers.remove(event.pointer);
+    if (_touchLongPressFired) {
+      _touchLongPressFired = false;
+      _resetGestureState();
+      return;
+    }
     if (_mode == _ActiveGestureMode.none) return;
     final mode = _mode;
     final downPos = _downLocal;
@@ -2286,7 +2340,11 @@ class _PageAnnotationOverlayState extends State<_PageAnnotationOverlay> {
                 onPointerDown: _onPointerDown,
                 onPointerMove: _onPointerMove,
                 onPointerUp: _onPointerUp,
-                onPointerCancel: (_) => _resetGestureState(),
+                onPointerCancel: (ev) {
+                  _cancelTouchLongPress();
+                  _downPointers.remove(ev.pointer);
+                  _resetGestureState();
+                },
                 child: RepaintBoundary(
                   child: CustomPaint(
                     size: Size.infinite,

@@ -19,6 +19,7 @@ import '../../services/ofd/ofd_models.dart';
 import '../../state/editor_controller.dart';
 import '../../utils/page_range.dart';
 import '../theme/app_theme.dart';
+import '../widgets/app_brand_logo.dart';
 import '../widgets/desktop_controls.dart';
 import '../widgets/hover_feedback.dart';
 
@@ -1439,8 +1440,14 @@ Future<void> showAboutSelfCheckDialog(
         return AlertDialog(
           title: DesktopDialogHeader(
             icon: Icons.picture_as_pdf_rounded,
+            leading: AppBrandLogo(
+              size: 38,
+              borderRadius: BorderRadius.circular(AppTheme.controlRadius),
+            ),
             title: '关于与环境自检',
-            subtitle: 'PDF 编辑器 v2.4.0（Flutter + PDFium 原生桌面版）',
+            subtitle: Platform.isAndroid
+                ? 'PDF 编辑器 v2.5.0（Flutter + PDFium 移动版）'
+                : 'PDF 编辑器 v2.5.0（Flutter + PDFium 原生桌面版）',
             onClose: () => Navigator.of(ctx).pop(),
           ),
           content: SizedBox(
@@ -1451,7 +1458,9 @@ Future<void> showAboutSelfCheckDialog(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    '专为 Windows 10/11 64 位重构，完全离线运行，支持原生 PDFium 光栅化与 Windows OCR。',
+                    Platform.isAndroid
+                        ? '本地离线 PDF / OFD 阅读、批注与页面处理引擎，支持原生 PDFium 渲染、Android SAF 文件存取与系统打印。'
+                        : '专为 Windows 10/11 64 位重构，完全离线运行，支持原生 PDFium 光栅化与 Windows OCR。',
                     style: TextStyle(
                       fontSize: AppTypography.body,
                       color: c.mutedText,
@@ -1467,7 +1476,12 @@ Future<void> showAboutSelfCheckDialog(
                     ),
                     child: Column(
                       children: [
-                        _EnvRow('操作系统', '${Platform.operatingSystemVersion} (x64)'),
+                        _EnvRow(
+                          '操作系统',
+                          Platform.isAndroid
+                              ? 'Android ${Platform.operatingSystemVersion}'
+                              : '${Platform.operatingSystemVersion} (x64)',
+                        ),
                         Divider(height: 12, color: c.border.withValues(alpha: 0.7)),
                         const _EnvRow('渲染引擎', 'Flutter Impeller/Skia + PDFium C++'),
                         Divider(height: 12, color: c.border.withValues(alpha: 0.7)),
@@ -1503,11 +1517,12 @@ Future<void> showAboutSelfCheckDialog(
                         },
                       ),
                       const Spacer(),
-                      OutlinedButton.icon(
-                        onPressed: () => NativeBridge.openFolder(logDir.path),
-                        icon: const Icon(Icons.folder_open_rounded, size: 16),
-                        label: const Text('打开日志目录'),
-                      ),
+                      if (!Platform.isAndroid)
+                        OutlinedButton.icon(
+                          onPressed: () => NativeBridge.openFolder(logDir.path),
+                          icon: const Icon(Icons.folder_open_rounded, size: 16),
+                          label: const Text('打开日志目录'),
+                        ),
                     ],
                   ),
                 ],

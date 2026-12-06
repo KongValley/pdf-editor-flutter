@@ -15,6 +15,8 @@ import 'package:pdfrx/pdfrx.dart';
 import 'models/annotation_model.dart';
 import 'services/image_to_pdf_service.dart';
 import 'services/native_bridge.dart';
+import 'services/pdf_font_fallback_service.dart';
+import 'services/platform_file_service.dart';
 import 'services/recent_and_log_service.dart';
 import 'state/editor_controller.dart';
 import 'ui/dialogs/batch_dialogs.dart';
@@ -24,6 +26,7 @@ import 'ui/layout/workspace_breakpoints.dart';
 import 'ui/theme/app_theme.dart';
 import 'ui/widgets/desktop_controls.dart';
 import 'ui/widgets/document_tab_bar.dart';
+import 'ui/widgets/mobile_editor_shell.dart';
 import 'ui/widgets/modern_status_bar.dart';
 import 'ui/widgets/modern_top_bar.dart';
 import 'ui/widgets/pdf_workspace_view.dart';
@@ -37,6 +40,7 @@ import 'utils/page_range.dart';
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   await pdfrxFlutterInitialize();
+  await PdfFontFallbackService.ensurePrewarmed();
   final initialDocs = args
       .where(
         (a) =>
@@ -100,6 +104,9 @@ class _PdfEditorAppState extends State<PdfEditorApp> {
             GlobalWidgetsLocalizations.delegate,
             GlobalCupertinoLocalizations.delegate,
           ],
+          onUnknownRoute: (_) => MaterialPageRoute<void>(
+            builder: (_) => const SizedBox.shrink(),
+          ),
           home: PdfEditorShell(
             controller: _controller,
             initialFilePath: widget.initialFilePath,
@@ -875,10 +882,9 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     if (res.exportFormat == ExportFormatChoice.pngEach ||
         res.exportFormat == ExportFormatChoice.jpgEach) {
       final asJpeg = res.exportFormat == ExportFormatChoice.jpgEach;
-      final outDir = (await FilePicker.pickDirectory(
+      final outDir = await PlatformFileService.pickExportDirectory(
         dialogTitle: asJpeg ? '选择 JPG 输出目录' : '选择 PNG 输出目录',
-      ))
-          ?.toFilePath(windows: Platform.isWindows);
+      );
       if (outDir == null || outDir.trim().isEmpty) return;
       await ctrl.exportImages(
         pagesZeroBased: res.pagesZeroBased,
@@ -1209,6 +1215,35 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
         ),
       ),
       PopupMenuItem(
+        value: 'page_duplicate',
+        enabled: !ctrl.encrypted && !ctrl.isBusy,
+        height: 36,
+        child: const DesktopMenuItemRow(
+          icon: Icons.control_point_duplicate_rounded,
+          label: '复制此页',
+        ),
+      ),
+      PopupMenuItem(
+        value: 'page_move_prev',
+        enabled: !ctrl.encrypted && !ctrl.isBusy && pageZeroBased > 0,
+        height: 36,
+        child: const DesktopMenuItemRow(
+          icon: Icons.arrow_back_rounded,
+          label: '前移一页',
+        ),
+      ),
+      PopupMenuItem(
+        value: 'page_move_next',
+        enabled: !ctrl.encrypted &&
+            !ctrl.isBusy &&
+            pageZeroBased < ctrl.pageCount - 1,
+        height: 36,
+        child: const DesktopMenuItemRow(
+          icon: Icons.arrow_forward_rounded,
+          label: '后移一页',
+        ),
+      ),
+      PopupMenuItem(
         value: 'page_extract',
         enabled: !ctrl.isBusy,
         height: 36,
@@ -1323,6 +1358,15 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
       case 'page_insert_blank':
         await ctrl.insertBlankPageAfter(pageZeroBased);
         break;
+      case 'page_duplicate':
+        await ctrl.duplicatePages([pageZeroBased]);
+        break;
+      case 'page_move_prev':
+        await ctrl.movePage(pageZeroBased, pageZeroBased - 1);
+        break;
+      case 'page_move_next':
+        await ctrl.movePage(pageZeroBased, pageZeroBased + 1);
+        break;
       case 'page_extract':
         final outPdf = await NativeBridge.pickSaveFile(
           dialogTitle: '提取第 ${pageZeroBased + 1} 页',
@@ -1339,10 +1383,9 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
         }
         break;
       case 'page_export_png':
-        final outDir = (await FilePicker.pickDirectory(
+        final outDir = await PlatformFileService.pickExportDirectory(
           dialogTitle: '选择导出 PNG 的目录',
-        ))
-            ?.toFilePath(windows: Platform.isWindows);
+        );
         if (outDir != null && outDir.trim().isNotEmpty) {
           await ctrl.exportImages(
             pagesZeroBased: [pageZeroBased],
@@ -1402,7 +1445,9 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     final c = context.appColors;
 
     return DropTarget(
-      enable: !ctrl.isBusy && (ModalRoute.of(context)?.isCurrent ?? true),
+      enable: !Platform.isAndroid &&
+          !ctrl.isBusy &&
+          (ModalRoute.of(context)?.isCurrent ?? true),
       onDragEntered: (_) => setState(() => _draggingFilesOver = true),
       onDragExited: (_) => setState(() => _draggingFilesOver = false),
       onDragDone: _onFilesDropped,
@@ -1479,7 +1524,32 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
               policy: OrderedTraversalPolicy(),
               child: Stack(
                 children: [
-                  Column(
+                  if (spec.isMobile)
+                    MobileEditorShell(
+                      controller: ctrl,
+                      workspaceKey: _workspaceKey,
+                      workspaceFocusNode: _workspaceFocusNode,
+                      onOpenFile: _handleOpenFile,
+                      onSelectTab: _handleSelectTab,
+                      onCloseTab: _handleCloseTab,
+                      onMergePdf: () => _handleMergePdf(),
+                      onImageToPdf: () => _handleImageToPdf(),
+                      onOpenPath: _openPath,
+                      onSave: _handleSave,
+                      onSaveAs: _handleSaveAs,
+                      onExportCurrentPng: _handleExportCurrentPng,
+                      onExportPagesDialog: _handleExportPagesDialog,
+                      onPrintDialog: _handlePrintDialog,
+                      onDeletePagesDialog: _handleDeletePagesDialog,
+                      onExtractPagesDialog: _handleExtractPagesDialog,
+                      onSecurityDecrypt: _handleSecurityDecrypt,
+                      onCompressPdf: _handleCompressPdf,
+                      onApplyRedactions: _handleApplyRedactions,
+                      onOpenCommandPalette: _openCommandPalette,
+                      onContextMenu: _showContextMenu,
+                    )
+                  else
+                    Column(
                     children: [
                       FocusTraversalOrder(
                         order: const NumericFocusOrder(0),
@@ -1673,7 +1743,10 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
             // 加载 / 批处理状态提示气泡
             if (ctrl.isBusy || ctrl.loading)
               Positioned(
-                top: DocumentTabBar.height + ModernTopBar.height + 8,
+                top: (spec.isMobile
+                        ? MobileEditorShell.topBarHeight
+                        : DocumentTabBar.height + ModernTopBar.height) +
+                    8,
                 left: 0,
                 right: 0,
                 child: IgnorePointer(
@@ -1717,7 +1790,13 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
             // 底部 Toast 提示
             if (ctrl.toastMessage != null)
               Positioned(
-                bottom: 44,
+                bottom: spec.isMobile
+                    ? MobileEditorShell.bottomBarHeight +
+                        (ctrl.hasDocument
+                            ? MobileEditorShell.pageFilmstripHeight
+                            : 0) +
+                        16
+                    : 44,
                 left: 0,
                 right: 0,
                 child: IgnorePointer(

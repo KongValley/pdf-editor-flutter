@@ -458,7 +458,60 @@ class ExportAndPrintService {
     }
   }
 
-  /// 流式分页 GDI 打印（先弹窗启动 PrintDoc，再逐页渲染即打即删，支持中途取消）
+  static Future<NativePrintResult> _printPagesAndroid({
+    required String filePath,
+    required String jobName,
+    required List<int> pagesZeroBased,
+    required bool includeAnnotations,
+    required List<PdfAnnotationItem> allAnnotations,
+    required Map<String, Uint8List> resolvedImages,
+    String? password,
+    void Function(int done, int total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    if (isCancelled?.call() ?? false) {
+      return const NativePrintResult(ok: false, canceled: true);
+    }
+    onProgress?.call(0, pagesZeroBased.length);
+    final tmpDir = Directory(
+      p.join(
+        Directory.systemTemp.path,
+        'pdf_ed_android_print_${DateTime.now().microsecondsSinceEpoch}',
+      ),
+    );
+    tmpDir.createSync(recursive: true);
+    try {
+      final tmpPdf = p.join(tmpDir.path, 'print_job.pdf');
+      final res = await PdfEngineService.exportPdfPages(
+        sourcePath: filePath,
+        targetPath: tmpPdf,
+        pagesZeroBased: pagesZeroBased,
+        includeAnnotations: includeAnnotations,
+        annotations: allAnnotations,
+        password: password,
+        resolvedImages: resolvedImages,
+      );
+      if (isCancelled?.call() ?? false) {
+        return const NativePrintResult(ok: false, canceled: true);
+      }
+      if (!res.ok) {
+        return NativePrintResult(
+          ok: false,
+          error: res.error ?? '生成待打印 PDF 失败',
+        );
+      }
+      onProgress?.call(pagesZeroBased.length, pagesZeroBased.length);
+      return await NativeBridge.printPdfFile(
+        filePath: tmpPdf,
+        jobName: jobName,
+        pageCount: pagesZeroBased.length,
+      );
+    } finally {
+      await tmpDir.delete(recursive: true).catchError((_) => tmpDir);
+    }
+  }
+
+  /// 流式分页 GDI 打印（桌面端弹窗流式发送，Android 通过 PrintManager 打印）
   static Future<NativePrintResult> printPages({
     required String filePath,
     required String jobName,
@@ -470,12 +523,26 @@ class ExportAndPrintService {
     required bool includeAnnotations,
     required List<PdfAnnotationItem> allAnnotations,
     required Map<String, ui.Image> loadedImages,
+    Map<String, Uint8List> resolvedImages = const {},
     String? password,
     void Function(int done, int total)? onProgress,
     bool Function()? isCancelled,
   }) async {
     if (pagesZeroBased.isEmpty) {
       return const NativePrintResult(ok: false, error: '没有可打印的页面');
+    }
+    if (Platform.isAndroid) {
+      return _printPagesAndroid(
+        filePath: filePath,
+        jobName: jobName,
+        pagesZeroBased: pagesZeroBased,
+        includeAnnotations: includeAnnotations,
+        allAnnotations: allAnnotations,
+        resolvedImages: resolvedImages,
+        password: password,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+      );
     }
     final rotSteps = ((viewRotationDeg ~/ 90) % 4 + 4) % 4;
     final firstSz = pageSizes[pagesZeroBased.first];

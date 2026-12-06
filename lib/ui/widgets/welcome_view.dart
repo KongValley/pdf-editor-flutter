@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 
 import '../../state/editor_controller.dart';
 import '../theme/app_theme.dart';
+import 'app_brand_logo.dart';
 import 'hover_feedback.dart';
 
 class WelcomeView extends StatelessWidget {
@@ -33,10 +34,13 @@ class WelcomeView extends StatelessWidget {
       builder: (context, constraints) {
         final hasRecent = controller.recentFiles.isNotEmpty;
         final isWide = constraints.maxWidth >= 1100 && hasRecent;
+        final isNarrowMobile = constraints.maxWidth < 520;
         final cardMaxWidth = isWide
             ? math.max(320.0, math.min(1060.0, constraints.maxWidth - 48.0))
-            : math.max(280.0, math.min(620.0, constraints.maxWidth - 32.0));
-        final cardPadding = constraints.maxWidth < 1080 ? 20.0 : 28.0;
+            : math.max(240.0, math.min(620.0, constraints.maxWidth - 24.0));
+        final cardPadding = isNarrowMobile
+            ? 16.0
+            : (constraints.maxWidth < 1080 ? 20.0 : 28.0);
 
         final actionColumn = Column(
           mainAxisSize: MainAxisSize.min,
@@ -44,18 +48,9 @@ class WelcomeView extends StatelessWidget {
           children: [
             Row(
               children: [
-                Container(
-                  width: 46,
-                  height: 46,
-                  decoration: BoxDecoration(
-                    color: c.accentSoft,
-                    borderRadius: BorderRadius.circular(AppTheme.panelRadius),
-                  ),
-                  child: Icon(
-                    Icons.picture_as_pdf_rounded,
-                    size: 26,
-                    color: c.accent,
-                  ),
+                AppBrandLogo(
+                  size: 46,
+                  borderRadius: BorderRadius.circular(AppTheme.panelRadius),
                 ),
                 const SizedBox(width: 14),
                 Expanded(
@@ -100,7 +95,9 @@ class WelcomeView extends StatelessWidget {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      '拖放 PDF / OFD 或 PNG/JPEG 图片到窗口任意位置，或点击下方入口开始',
+                      Platform.isAndroid || isNarrowMobile
+                          ? '点击下方入口从手机选择 PDF / OFD 或图片开始编辑'
+                          : '拖放 PDF / OFD 或 PNG/JPEG 图片到窗口任意位置，或点击下方入口开始',
                       style: TextStyle(
                         fontSize: AppTypography.caption,
                         color: c.mutedText,
@@ -115,7 +112,11 @@ class WelcomeView extends StatelessWidget {
             FilledButton.icon(
               onPressed: onOpenFile,
               icon: const Icon(Icons.folder_open_rounded, size: 18),
-              label: const Text('打开 PDF / OFD 文件 (Ctrl+O)'),
+              label: Text(
+                isNarrowMobile
+                    ? '打开 PDF / OFD 文件'
+                    : '打开 PDF / OFD 文件 (Ctrl+O)',
+              ),
               style: FilledButton.styleFrom(
                 padding: const EdgeInsets.symmetric(vertical: 14),
                 shape: RoundedRectangleBorder(

@@ -68,60 +68,165 @@ class OfdFontResolver {
         }
       } catch (_) {}
     }
-    return _readWindowsFallback(font.family);
+    return _readPlatformFallback(font.family);
   }
 
   Future<Uint8List?> resolveDefaultCjk() async {
     final defaultPath = SystemFontsService.findDefaultCjkFontPath();
     if (defaultPath != null && File(defaultPath).existsSync()) {
       try {
-        final extracted = extractStandaloneTtf(
-          await File(defaultPath).readAsBytes(),
-          0,
-        );
-        if (isTrueTypeOutlineFont(extracted)) {
-          return extracted;
+        final rawBytes = await File(defaultPath).readAsBytes();
+        for (final idx in const [0, 2, 1]) {
+          try {
+            final extracted = extractStandaloneTtf(rawBytes, idx);
+            if (isTrueTypeOutlineFont(extracted)) {
+              return extracted;
+            }
+          } catch (_) {
+            break;
+          }
         }
       } catch (_) {}
     }
-    return _readWindowsFallback('SimSun');
+    return _readPlatformFallback('SimSun');
   }
 
   static List<String> aliasesForFamily(String family) {
     final key = family.trim().toLowerCase();
     if (key.contains('小标宋') || key.contains('fzxbsjw')) {
-      return const ['方正小标宋', '方正小标宋简体', 'FZXBSJW', 'SimSun', '宋体'];
+      return const [
+        '方正小标宋',
+        '方正小标宋简体',
+        'FZXBSJW',
+        'SimSun',
+        '宋体',
+        'Noto Serif CJK SC',
+        'Noto Sans CJK SC',
+      ];
     }
     if (key.contains('宋体') ||
         key.contains('simsun') ||
         key.contains('nsimsun') ||
         key.contains('stsong') ||
         key.contains('songti')) {
-      return const ['SimSun', '宋体', 'NSimSun', 'STSong'];
+      return const [
+        'SimSun',
+        '宋体',
+        'NSimSun',
+        'STSong',
+        'Noto Serif CJK SC',
+        'Noto Sans CJK SC',
+      ];
     }
     if (key.contains('仿宋') ||
         key.contains('fangsong') ||
         key.contains('simfang')) {
-      return const ['FangSong', '仿宋', '仿宋_GB2312', '方正仿宋'];
+      return const [
+        'FangSong',
+        '仿宋',
+        '仿宋_GB2312',
+        '方正仿宋',
+        'Noto Serif CJK SC',
+        'Noto Sans CJK SC',
+      ];
     }
     if (key.contains('楷体') ||
         key.contains('kaiti') ||
         key.contains('simkai')) {
-      return const ['KaiTi', '楷体', '楷体_GB2312', '方正楷体'];
+      return const [
+        'KaiTi',
+        '楷体',
+        '楷体_GB2312',
+        '方正楷体',
+        'Noto Serif CJK SC',
+        'Noto Sans CJK SC',
+      ];
     }
     if (key.contains('黑体') ||
         key.contains('simhei') ||
         key.contains('微软雅黑') ||
         key.contains('microsoft yahei')) {
-      return const ['SimHei', '黑体', 'Microsoft YaHei', '微软雅黑'];
+      return const [
+        'SimHei',
+        '黑体',
+        'Microsoft YaHei',
+        '微软雅黑',
+        'Noto Sans CJK SC',
+        'MiSans',
+        'HarmonyOS Sans SC',
+        'Droid Sans Fallback',
+      ];
     }
     if (key.contains('courier') ||
         key.contains('consolas') ||
         key.contains('ocr') ||
         key.contains('等宽')) {
-      return const ['Courier New', 'Courier', 'Consolas'];
+      return const ['Courier New', 'Courier', 'Consolas', 'Droid Sans Mono'];
     }
-    return [family, 'SimSun', 'SimHei', 'FangSong'];
+    return [
+      family,
+      'SimSun',
+      'SimHei',
+      'FangSong',
+      'Noto Sans CJK SC',
+      'MiSans',
+      'Droid Sans Fallback',
+    ];
+  }
+
+  static Uint8List? _readPlatformFallback(String family) {
+    if (Platform.isWindows) return _readWindowsFallback(family);
+    if (Platform.isAndroid) return _readAndroidFallback(family);
+    return null;
+  }
+
+  static Uint8List? _readAndroidFallback(String family) {
+    final key = family.trim().toLowerCase();
+    final preferred = <String>[
+      if (key.contains('courier') || key.contains('consolas') || key.contains('等宽'))
+        ...const ['DroidSansMono.ttf', 'RobotoMono-Regular.ttf']
+      else if (key.contains('楷体') || key.contains('kaiti') || key.contains('simkai'))
+        ...const [
+          'Coca-ColaCareFontKaiTi.TTF',
+          'DroidSansFallback.ttf',
+          'MiSansVF.ttf',
+          'MiSans-Regular.ttf',
+        ]
+      else
+        ...const [
+          'DroidSansFallback.ttf',
+          'MiSansVF.ttf',
+          'MiSans-Regular.ttf',
+          'MiSansC_3.005.ttf',
+          'HarmonyOS_Sans_SC_Regular.ttf',
+          'HarmonyOS_Sans_SC.ttf',
+          'OPPOSans-Regular.ttf',
+          'NotoSansSC-Regular.ttf',
+          'NotoSerifSC-Regular.ttf',
+          'NotoSansCJK-Regular.ttc',
+          'NotoSerifCJK-Regular.ttc',
+          'Roboto-Regular.ttf',
+        ],
+    ];
+    final dirs = SystemFontsService.platformFontDirs();
+    for (final fileName in preferred) {
+      for (final dir in dirs) {
+        final file = File('$dir/$fileName');
+        if (!file.existsSync()) continue;
+        try {
+          final raw = file.readAsBytesSync();
+          for (final idx in const [0, 2, 1]) {
+            try {
+              final extracted = extractStandaloneTtf(raw, idx);
+              if (isTrueTypeOutlineFont(extracted)) return extracted;
+            } catch (_) {
+              break;
+            }
+          }
+        } catch (_) {}
+      }
+    }
+    return null;
   }
 
   static Uint8List? _readWindowsFallback(String family) {

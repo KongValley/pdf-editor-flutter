@@ -21,6 +21,7 @@ import '../services/native_bridge.dart';
 import '../services/orientation_service.dart';
 import '../services/pdf_engine_service.dart';
 import '../services/pdf_outline_service.dart';
+import '../services/platform_file_service.dart';
 import '../services/recent_and_log_service.dart';
 import '../services/sidecar_service.dart';
 import '../services/system_fonts_service.dart';
@@ -1547,6 +1548,13 @@ class EditorController extends ChangeNotifier {
         }
       }
 
+      if (!await PlatformFileService.commitSavedFile(targetPath)) {
+        const err = '写入所选存储位置失败，请检查权限后重试';
+        showToast(err, isError: true);
+        addProblem('保存', err);
+        return false;
+      }
+
       // 同步 sidecar（与原版保持一致：明文 PDF 中 annotations 置空数组）
       await SidecarService.writeSidecar(targetPath, annotations: const []);
 
@@ -2863,8 +2871,9 @@ class EditorController extends ChangeNotifier {
           showToast(res.error ?? '合并失败', isError: true);
           return false;
         }
+        await PlatformFileService.commitSavedDirectory(p.dirname(targetPath));
         await PdfEngineService.logSaved('merge', targetPath);
-        if (openFolderAfter) {
+        if (openFolderAfter && !Platform.isAndroid) {
           await NativeBridge.openFolder(targetPath, select: true);
         }
         return true;
@@ -2926,6 +2935,7 @@ class EditorController extends ChangeNotifier {
           showToast(cmp.error ?? 'PDF 压缩失败', isError: true);
           addProblem('压缩优化', cmp.error ?? 'PDF 压缩失败');
         } else {
+          await PlatformFileService.commitSavedFile(targetPath);
           await PdfEngineService.logSaved('压缩优化', targetPath);
         }
         return cmp;
@@ -2969,6 +2979,7 @@ class EditorController extends ChangeNotifier {
         addProblem('解密副本', res.error ?? '解密保存失败');
         return false;
       }
+      await PlatformFileService.commitSavedFile(targetPath);
       await PdfEngineService.logSaved('解密另存为', targetPath);
       showToast('已生成无密 PDF 副本：${p.basename(targetPath)}');
       return true;
@@ -3056,6 +3067,7 @@ class EditorController extends ChangeNotifier {
         addProblem('导出 PDF', res.error ?? '导出失败');
         return false;
       }
+      await PlatformFileService.commitSavedFile(targetPath);
       showToast('已导出：${p.basename(targetPath)}');
       return true;
     });
@@ -3087,6 +3099,7 @@ class EditorController extends ChangeNotifier {
         return;
       }
       await AppDataService.atomicWriteBytes(targetPath, res.pngBytes);
+      await PlatformFileService.commitSavedFile(targetPath);
       showToast('已导出图片：${p.basename(targetPath)}');
     });
   }
@@ -3123,6 +3136,7 @@ class EditorController extends ChangeNotifier {
             password: password,
           );
           if (res.ok) {
+            await PlatformFileService.commitSavedFile(targetPathOrDir);
             if (res.downscalePercent != null) {
               showToast('页数较多，长图已自动降到 ${res.downscalePercent}% 分辨率并导出');
             } else {
@@ -3147,7 +3161,12 @@ class EditorController extends ChangeNotifier {
             password: password,
           );
           if (res.ok) {
-            showToast('已导出 ${res.savedPaths.length} 张 $fmtLabel 到 $targetPathOrDir');
+            await PlatformFileService.commitSavedDirectory(targetPathOrDir);
+            showToast(
+              Platform.isAndroid
+                  ? '已导出 ${res.savedPaths.length} 张 $fmtLabel'
+                  : '已导出 ${res.savedPaths.length} 张 $fmtLabel 到 $targetPathOrDir',
+            );
           }
         }
         if (!res.ok) {
@@ -3174,6 +3193,7 @@ class EditorController extends ChangeNotifier {
         return false;
       }
       await AppDataService.atomicWriteString(targetPath, txt);
+      await PlatformFileService.commitSavedFile(targetPath);
       showToast('已导出文本到 ${p.basename(targetPath)}');
       return true;
     });
@@ -3200,6 +3220,7 @@ class EditorController extends ChangeNotifier {
         includeAnnotations: includeAnnotations,
         allAnnotations: annotations,
         loadedImages: loadedImages,
+        resolvedImages: imageBytesCache,
         password: password,
         onProgress: onProgress,
         isCancelled: isCancelled,
@@ -3251,6 +3272,7 @@ class EditorController extends ChangeNotifier {
       showToast(res.error ?? '转换失败', isError: true);
       return false;
     }
+    await PlatformFileService.commitSavedFile(targetPath);
     if (res.failedFiles.isNotEmpty) {
       addProblem('图片转 PDF', '以下图片已跳过：${res.failedFiles.join("、")}');
     }
@@ -3619,6 +3641,7 @@ class EditorController extends ChangeNotifier {
         asMarkdown: asMarkdown,
       );
       await AppDataService.atomicWriteString(targetPath, content);
+      await PlatformFileService.commitSavedFile(targetPath);
       showToast('已导出批注到 ${p.basename(targetPath)}');
       return true;
     } catch (e) {
