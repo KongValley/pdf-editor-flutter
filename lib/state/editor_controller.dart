@@ -96,6 +96,7 @@ class EditorController extends ChangeNotifier {
   /// 页面操作后同步隐藏 PdfViewer 短暂释放句柄（覆盖原路径时用）
   bool suspendViewer = false;
   bool loading = false;
+  Completer<void>? _pendingOpen;
   String? loadError;
 
   int get pageCount => _activeSession.pageCount;
@@ -238,7 +239,6 @@ class EditorController extends ChangeNotifier {
 
   List<int> get _backHistory => _activeSession.backHistory;
   List<int> get _forwardHistory => _activeSession.forwardHistory;
-  Timer? _historyDebounce;
   bool _navigatingHistory = false;
 
   List<RecentDocumentEntry> recentFiles = [];
@@ -521,7 +521,7 @@ class EditorController extends ChangeNotifier {
     notifyListeners();
   }
 
-  static String _normPath(String path) => p.normalize(path).toLowerCase();
+  static String _normPath(String path) => p.canonicalize(path);
 
   _DocumentSession? _findSessionByPath(String path) {
     final norm = _normPath(path);
@@ -875,6 +875,7 @@ class EditorController extends ChangeNotifier {
   }
 
   Future<T?> runBusy<T>(String message, Future<T> Function() task) async {
+    if (loading || _disposed) return null;
     if (busyMessage != null) {
       showToast('正在执行「$busyMessage」，请稍候…', isError: true);
       return null;
@@ -1036,6 +1037,7 @@ class EditorController extends ChangeNotifier {
   ({Directory? workDir, String? bridgePath}) _detachSessionResources(
     _DocumentSession s,
   ) {
+    s.historyDebounce?.cancel();
     s.undoStack.clear();
     s.redoStack.clear();
     s.batchStartSnapshot = null;
@@ -1099,13 +1101,32 @@ class EditorController extends ChangeNotifier {
     }
   }
 
-  void _remapOfdMetadata(int? Function(int oldPageIndex) mapper) {
-    if (!isOfdSource) return;
-    ofdSeals = [for (final seal in ofdSeals) seal.remapPages(mapper)];
-    _ofdOutlines = [
-      for (final node in _ofdOutlines) node.remapPages(mapper),
-    ];
-    outlineNodes = _convertOfdOutlines(_ofdOutlines, pageCount);
+  void _remapPageMetadata(int? Function(int oldPageIndex) mapper) {
+    if (isOfdSource) {
+      ofdSeals = [for (final seal in ofdSeals) seal.remapPages(mapper)];
+      _ofdOutlines = [
+        for (final node in _ofdOutlines) node.remapPages(mapper),
+      ];
+      if (!hasCustomOutlines) {
+        outlineNodes = _convertOfdOutlines(_ofdOutlines, pageCount);
+        return;
+      }
+    }
+    if (outlineNodes.isEmpty) return;
+    PdfOutlineNode remap(PdfOutlineNode node) {
+      final dest = node.dest;
+      final index = dest == null ? null : mapper(dest.pageNumber - 1);
+      return PdfOutlineNode(
+        title: node.title,
+        dest: index == null || dest == null
+            ? null
+            : PdfDest(index + 1, dest.command, dest.params),
+        children: node.children.map(remap).toList(),
+      );
+    }
+
+    outlineNodes = outlineNodes.map(remap).toList();
+    hasCustomOutlines = true;
   }
 
   // -------------------------------------------------------------------------
@@ -1122,7 +1143,11 @@ class EditorController extends ChangeNotifier {
     int? initialViewRotationOverride,
     bool silentOnError = false,
   }) async {
-    if (isBusy) return false;
+    // 系统“打开方式”和启动时恢复标签可能同时到达。
+    while (_pendingOpen != null) {
+      await _pendingOpen!.future;
+    }
+    if (_disposed || isBusy) return false;
 
     final existing = _findSessionByPath(path);
     if (existing != null && !forceReload) {
@@ -1141,6 +1166,7 @@ class EditorController extends ChangeNotifier {
       return true;
     }
 
+    final pending = _pendingOpen = Completer<void>();
     loading = true;
     loadError = null;
     notifyListeners();
@@ -1164,7 +1190,9 @@ class EditorController extends ChangeNotifier {
         final inspect = await PdfEngineService.inspectDocument(
           inspectPath,
           password: attemptPw,
+          loadAnnotationImages: true,
         );
+        if (_disposed) return false;
         if (inspect.passwordRequired) {
           if (promptPassword == null) {
             loading = false;
@@ -1201,7 +1229,9 @@ class EditorController extends ChangeNotifier {
         if (existing != null) {
           _disposeSessionImages(existing);
           replaceCleanup = _detachSessionResources(existing);
-          targetSession = existing;
+          targetSession = _DocumentSession()
+            ..viewerRevision = existing.viewerRevision;
+          _sessions[_sessions.indexOf(existing)] = targetSession;
         } else if (!_activeSession.hasDocument &&
             _activeSession.filePath == null &&
             _sessions.isEmpty) {
@@ -1238,25 +1268,20 @@ class EditorController extends ChangeNotifier {
         targetSession.outlineNodes = bridgeResult == null
             ? []
             : _convertOfdOutlines(targetSession.ofdOutlines, inspect.pageCount);
+        _activeSession = targetSession;
         if (bridgeResult != null && bridgeResult.warnings.isNotEmpty) {
           _recordOfdWarnings(bridgeResult.warnings);
         }
 
-        // 切换为新会话
-        _activeSession = targetSession;
-
         // 读取批注：加密文档优先加载已保存的 sidecar（即使已清空为 []），
         // 非加密文档优先使用 PDF 内部 /PdEditorData，并在后台展示剥离副本防止重影。
         final sidecar = await SidecarService.readSidecar(path);
+        if (_disposed) return false;
         if (targetSession.encrypted) {
           if (sidecar != null) {
             targetSession.annotations = sidecar.annotations
                 .where((a) => a.page >= 0 && a.page < targetSession.pageCount)
                 .toList();
-            if (sidecar.outlines != null) {
-              targetSession.outlineNodes = sidecar.outlines!;
-              targetSession.hasCustomOutlines = true;
-            }
           } else {
             targetSession.annotations = inspect.annotations;
           }
@@ -1271,27 +1296,25 @@ class EditorController extends ChangeNotifier {
           if (stripRes.ok) {
             targetSession.activeRenderPath = strippedPath;
           }
-          if (targetSession.isOfdSource && sidecar?.outlines != null) {
-            targetSession.outlineNodes = sidecar!.outlines!;
-            targetSession.hasCustomOutlines = true;
-          }
         } else if (sidecar != null && sidecar.annotations.isNotEmpty) {
           targetSession.annotations = sidecar.annotations
               .where((a) => a.page >= 0 && a.page < targetSession.pageCount)
               .toList();
-          if (targetSession.isOfdSource && sidecar.outlines != null) {
-            targetSession.outlineNodes = sidecar.outlines!;
-            targetSession.hasCustomOutlines = true;
-          }
         } else {
           targetSession.annotations = [];
         }
+        if ((targetSession.encrypted || isOfd) && sidecar?.outlines != null) {
+          targetSession.outlineNodes = sidecar!.outlines!;
+          targetSession.hasCustomOutlines = true;
+        }
 
         // 异步加载批注引用图片与自定义字体
-        unawaited(_restoreAnnotationAssets(targetSession.annotations));
+        targetSession.imageBytesCache.addAll(inspect.annotationImages);
+        unawaited(_restoreAnnotationAssets(targetSession));
 
         // 恢复上次阅读页
         final recent = await AppDataService.getRecentFor(path);
+        if (_disposed) return false;
         final defaultResumePage =
             (recent != null && recent.page > 1 && recent.page <= pageCount)
             ? recent.page
@@ -1352,6 +1375,7 @@ class EditorController extends ChangeNotifier {
         return true;
       }
     } catch (e) {
+      if (_disposed) return false;
       loading = false;
       loadError = '打开文档异常：$e';
       if (!silentOnError) {
@@ -1360,6 +1384,8 @@ class EditorController extends ChangeNotifier {
       notifyListeners();
       return false;
     } finally {
+      _pendingOpen = null;
+      pending.complete();
       if (!bridgeAdopted && bridgeResult != null) {
         final orphan = File(bridgeResult.pdfPath);
         if (orphan.existsSync()) {
@@ -1369,10 +1395,11 @@ class EditorController extends ChangeNotifier {
     }
   }
 
-  Future<void> _restoreAnnotationAssets(List<PdfAnnotationItem> items) async {
-    for (final ann in items) {
-      if (ann.kind == AnnotationKind.image && ann.refPath.isNotEmpty) {
-        await ensureImageLoaded(ann.imgId, ann.refPath);
+  Future<void> _restoreAnnotationAssets(_DocumentSession session) async {
+    for (final ann in session.annotations) {
+      if (_disposed || !_sessions.contains(session)) return;
+      if (ann.kind == AnnotationKind.image) {
+        await _loadImage(session, ann.imgId, ann.refPath);
       }
       if ((ann.kind == AnnotationKind.text ||
               ann.kind == AnnotationKind.stamp) &&
@@ -1384,20 +1411,34 @@ class EditorController extends ChangeNotifier {
         }
       }
     }
-    notifyListeners();
+    if (!_disposed && session == _activeSession) notifyListeners();
   }
 
-  Future<String?> ensureImageLoaded(String imgId, String refPath) async {
-    if (loadedImages.containsKey(imgId)) return imgId;
-    if (refPath.isEmpty || !File(refPath).existsSync()) return null;
+  Future<String?> ensureImageLoaded(String imgId, String refPath) =>
+      _loadImage(_activeSession, imgId, refPath);
+
+  Future<String?> _loadImage(
+    _DocumentSession session,
+    String imgId,
+    String refPath,
+  ) async {
+    if (session.loadedImages.containsKey(imgId)) return imgId;
     try {
-      final bytes = await File(refPath).readAsBytes();
+      final bytes = session.imageBytesCache[imgId] ??
+          await File(refPath).readAsBytes();
       final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      codec.dispose();
-      imageBytesCache[imgId] = bytes;
-      loadedImages[imgId] = frame.image;
-      notifyListeners();
+      final frame = await codec.getNextFrame().whenComplete(codec.dispose);
+      if (_disposed || (session != _activeSession && !_sessions.contains(session))) {
+        frame.image.dispose();
+        return null;
+      }
+      session.imageBytesCache[imgId] = bytes;
+      if (session.loadedImages.containsKey(imgId)) {
+        frame.image.dispose();
+      } else {
+        session.loadedImages[imgId] = frame.image;
+      }
+      if (session == _activeSession) notifyListeners();
       return imgId;
     } catch (_) {
       return null;
@@ -1407,6 +1448,7 @@ class EditorController extends ChangeNotifier {
   Future<({String imgId, int width, int height})?> importImageFile(
     String imagePath,
   ) async {
+    final session = _activeSession;
     try {
       final rawBytes = await File(imagePath).readAsBytes();
       var normalizedBytes = rawBytes;
@@ -1420,11 +1462,14 @@ class EditorController extends ChangeNotifier {
         normalizedBytes = Uint8List.fromList(img.encodePng(decoded));
         codec = await ui.instantiateImageCodec(normalizedBytes);
       }
-      final frame = await codec.getNextFrame();
+      final frame = await codec.getNextFrame().whenComplete(codec.dispose);
+      if (_disposed || session != _activeSession) {
+        frame.image.dispose();
+        return null;
+      }
       final imgId = _uuid.v4();
       imageBytesCache[imgId] = normalizedBytes;
       loadedImages[imgId] = frame.image;
-      codec.dispose();
       notifyListeners();
       return (
         imgId: imgId,
@@ -1436,8 +1481,77 @@ class EditorController extends ChangeNotifier {
     }
   }
 
+  bool _canWriteTarget(String path, {bool allowCurrent = false}) {
+    final session = _findSessionByPath(path);
+    if (session == null || (allowCurrent && session == _activeSession)) {
+      return true;
+    }
+    showToast('目标文件已在标签页中打开，请选择其他文件名', isError: true);
+    return false;
+  }
+
+  Future<bool> _commitOutput(String path, {bool directory = false}) async {
+    final ok = directory
+        ? await PlatformFileService.commitSavedDirectory(path)
+        : await PlatformFileService.commitSavedFile(path);
+    if (!ok) {
+      const error = '写入所选存储位置失败，请重新选择位置或检查权限后重试';
+      showToast(error, isError: true);
+      addProblem('保存', error);
+    }
+    return ok;
+  }
+
+  bool get _needsOutlineWrite =>
+      hasCustomOutlines || (isOfdSource && outlineNodes.isNotEmpty);
+
+  /// 供保存、分享和压缩使用。调用方提供独立的临时路径。
+  Future<PdfOpSaveResult> writeCurrentPdf(String tempPath) async {
+    final result = await PdfEngineService.saveWithAnnotations(
+      sourcePath: activeRenderPath!,
+      targetPath: tempPath,
+      annotations: annotations,
+      password: password,
+      resolvedImages: imageBytesCache,
+    );
+    if (!result.ok || !_needsOutlineWrite) return result;
+    final outlineResult = await PdfOutlineService.writeOutlinesToPdf(
+      sourcePath: tempPath,
+      targetPath: tempPath,
+      outlines: outlineNodes,
+      password: password,
+    );
+    return outlineResult.ok ? result : outlineResult;
+  }
+
+  Future<bool> saveFromUi({bool saveAs = false}) async {
+    if (!hasDocument || filePath == null || isBusy || loading) return false;
+    flushPendingInlineEdits();
+    if (encrypted) {
+      if (!saveAs) return saveDocument();
+      showToast('加密 PDF 请使用“解密另存为无密副本”', isError: true);
+      return false;
+    }
+    final session = _activeSession;
+    final needsPicker = saveAs || isOfdSource ||
+        (Platform.isAndroid && !await NativeBridge.hasSaveTarget(filePath!));
+    if (session != _activeSession || _disposed) return false;
+    if (!needsPicker) return saveDocument();
+    final path = await NativeBridge.pickSaveFile(
+      dialogTitle: '另存为 PDF',
+      fileName: isOfdSource ? '$fileStem.pdf' : '${fileStem}_edited.pdf',
+      filterLabel: 'PDF 文档 (*.pdf)',
+      ext: 'pdf',
+    );
+    if (path == null || path.trim().isEmpty || session != _activeSession ||
+        _disposed) {
+      return false;
+    }
+    return saveDocument(saveAsPath: path);
+  }
+
   Future<bool> saveDocument({String? saveAsPath}) async {
-    if (!hasDocument || filePath == null) return false;
+    if (!hasDocument || filePath == null || loading || isBusy) return false;
     flushPendingInlineEdits();
     if (isOfdSource && saveAsPath == null) {
       const msg = 'OFD 原文件只读保护中，请使用“另存为 PDF”保存，原电子签章不会被覆盖。';
@@ -1452,37 +1566,46 @@ class EditorController extends ChangeNotifier {
       addProblem('保存', msg);
       return false;
     }
-    final isOverwriteOriginal =
-        saveAsPath == null &&
-        p.normalize(targetPath).toLowerCase() ==
-            p.normalize(filePath!).toLowerCase();
+    if (!_canWriteTarget(targetPath, allowCurrent: true)) return false;
+    if (encrypted && !isTabActive(targetPath)) {
+      showToast('加密 PDF 请使用“解密另存为无密副本”', isError: true);
+      return false;
+    }
 
     final res = await runBusy('正在保存文档…', () async {
-      if (encrypted && isOverwriteOriginal) {
+      try {
+        if (!encrypted) return await _savePdf(targetPath);
         await SidecarService.writeSidecar(
           targetPath,
           annotations: annotations,
           outlines: hasCustomOutlines ? outlineNodes : null,
         );
         _setDirty(false);
-        const msg = '加密文档未改写原文件，批注与书签已保存至同名 .pdfanno.json';
-        showToast(msg);
-        addProblem('保存', msg);
+        showToast('加密文档的批注与书签已保存至同名 .pdfanno.json');
         return true;
+      } on FileSystemException catch (e) {
+        final message = '保存失败，请检查目标位置和文件占用情况：${e.message}';
+        showToast(message, isError: true);
+        addProblem('保存', message, e.toString());
+        return false;
       }
+    });
+    return res ?? false;
+  }
 
-      final src = activeRenderPath!;
-      final tempDest = p.join(
-        (await _ensureWorkDir()).path,
-        'save_${DateTime.now().microsecondsSinceEpoch}_${_workSeq++}.pdf',
-      );
-      final writeRes = await PdfEngineService.saveWithAnnotations(
-        sourcePath: src,
-        targetPath: tempDest,
-        annotations: annotations,
-        password: password,
-        resolvedImages: imageBytesCache,
-      );
+  Future<bool> _savePdf(String targetPath) async {
+    final src = activeRenderPath!;
+    final keepPage = currentPage;
+    final keepScale = scale;
+    final overwritePreview = _normPath(src) == _normPath(targetPath);
+    final wasSuspended = suspendViewer;
+    final parent = File(targetPath).parent;
+    await parent.create(recursive: true);
+    // 临时文件与目标同目录，跨盘另存为也能通过重命名一次替换。
+    final staged = File(p.join(parent.path, '.${_uuid.v4()}.tmp'));
+    String? cleanPath;
+    try {
+      final writeRes = await writeCurrentPdf(staged.path);
       if (!writeRes.ok) {
         final err = writeRes.error ?? '保存失败';
         showToast(err, isError: true);
@@ -1493,75 +1616,40 @@ class EditorController extends ChangeNotifier {
         addProblem('保存提示', w);
       }
 
-      var outlinePersistedToPdf = false;
-      if (hasCustomOutlines) {
-        final outlineRes = await PdfOutlineService.writeOutlinesToPdf(
-          sourcePath: tempDest,
-          targetPath: tempDest,
-          outlines: outlineNodes,
-          password: password,
-        );
-        if (!outlineRes.ok) {
-          final err = outlineRes.error ?? '写入 PDF 书签大纲失败';
-          showToast(err, isError: true);
-          addProblem('保存大纲', err);
-          return false;
+      // 工作副本保留书签，批注仍由编辑层绘制。另存为后解除对原文件的依赖。
+      if (_needsOutlineWrite || isTabActive(src) || overwritePreview) {
+        cleanPath = await _createWorkingTarget();
+        if (_needsOutlineWrite && annotations.isNotEmpty) {
+          final stripped = await PdfEngineService.stripPdEditorAnnotations(
+            sourcePath: staged.path,
+            targetPath: cleanPath,
+          );
+          if (!stripped.ok) {
+            showToast(stripped.error ?? '生成预览副本失败', isError: true);
+            return false;
+          }
+        } else {
+          await (_needsOutlineWrite ? staged : File(src)).copy(cleanPath);
         }
-        outlinePersistedToPdf = true;
       }
-
-      // 若 activeRenderPath 指向目标文件自身（从未进过工作副本），先准备洁净工作副本并卸载 Viewer 释放句柄
-      final normTarget = p.normalize(targetPath).toLowerCase();
-      final normActive = p.normalize(src).toLowerCase();
-      final needsViewerSwap = normTarget == normActive;
-      var newRenderPath = src;
-      final keepPage = currentPage;
-      final keepScale = scale;
-
-      if (needsViewerSwap) {
-        final cleanRender = await _createWorkingTarget();
-        await File(src).copy(cleanRender);
-        newRenderPath = cleanRender;
+      if (overwritePreview && !wasSuspended) {
         suspendViewer = true;
         notifyListeners();
         await Future<void>.delayed(const Duration(milliseconds: 80));
       }
-
-      try {
-        final targetFile = File(targetPath);
-        if (!targetFile.parent.existsSync()) {
-          targetFile.parent.createSync(recursive: true);
-        }
-        final tmpFile = File(tempDest);
-        try {
-          await tmpFile.rename(targetPath);
-        } catch (_) {
-          await tmpFile.copy(targetPath);
-          await tmpFile.delete().catchError((_) => tmpFile);
-        }
-      } finally {
-        if (File(tempDest).existsSync()) {
-          await File(tempDest).delete().catchError((_) => File(tempDest));
-        }
-        if (needsViewerSwap) {
-          suspendViewer = false;
-        }
-      }
-
-      if (!await PlatformFileService.commitSavedFile(targetPath)) {
-        const err = '写入所选存储位置失败，请检查权限后重试';
-        showToast(err, isError: true);
-        addProblem('保存', err);
-        return false;
-      }
-
-      // 同步 sidecar（与原版保持一致：明文 PDF 中 annotations 置空数组）
-      await SidecarService.writeSidecar(targetPath, annotations: const []);
-
+      await staged.rename(targetPath);
+      if (!await _commitOutput(targetPath)) return false;
+      final newRenderPath = cleanPath ?? src;
       final oldPath = filePath!;
       final bridgePath = _ofdBridgePath;
       filePath = targetPath;
       activeRenderPath = newRenderPath;
+      suspendViewer = wasSuspended;
+      if (cleanPath != null) {
+        viewerRevision++;
+        _scheduleViewerRestore(page: keepPage, zoom: keepScale);
+      }
+      hasCustomOutlines = false;
       if (isOfdSource) {
         isOfdSource = false;
         sourceFilePath = null;
@@ -1594,23 +1682,25 @@ class EditorController extends ChangeNotifier {
       _syncWindowTitle();
       await AppDataService.recordRecent(targetPath, keepPage);
       recentFiles = await AppDataService.listRecent();
-      if (outlinePersistedToPdf) {
-        hasCustomOutlines = false;
-      }
       _setDirty(false);
       _scheduleSaveSession();
-      if (needsViewerSwap || outlinePersistedToPdf) {
-        viewRotationDeg = 0;
-        viewerRevision++;
-        _scheduleViewerRestore(page: keepPage, zoom: keepScale);
+      if (File(SidecarService.sidecarPathFor(targetPath)).existsSync()) {
+        try {
+          await SidecarService.writeSidecar(targetPath, annotations: const []);
+        } on FileSystemException catch (e) {
+          addProblem('保存', 'PDF 已保存，清理旧批注文件失败', e.toString());
+          showToast('PDF 已保存，旧批注文件清理失败', isError: true);
+          return true;
+        }
       }
-      notifyListeners();
-
       showToast('已保存：${p.basename(targetPath)}');
       await PdfEngineService.logSaved('保存文档', targetPath);
       return true;
-    });
-    return res ?? false;
+    } finally {
+      suspendViewer = wasSuspended;
+      if (staged.existsSync()) await staged.delete().catchError((_) => staged);
+      if (cleanPath != null) _deleteTempIfUnused(cleanPath);
+    }
   }
 
   List<PdfOutlineNode> _convertOfdOutlines(
@@ -2241,13 +2331,12 @@ class EditorController extends ChangeNotifier {
         : List.of(snap.pageRotations);
     viewRotationDeg = 0;
     annotations = List.of(snap.annotations);
-    hasCustomOutlines = snap.hasCustomOutlines;
+    hasCustomOutlines = snap.hasCustomOutlines ||
+        (!isOfdSource && snap.ofdOutlines.isNotEmpty);
+    outlineNodes = List.of(snap.outlineNodes);
     if (isOfdSource) {
       ofdSeals = List.of(snap.ofdSeals);
       _ofdOutlines = List.of(snap.ofdOutlines);
-      outlineNodes = _convertOfdOutlines(_ofdOutlines, pageCount);
-    } else if (snap.hasCustomOutlines) {
-      outlineNodes = List.of(snap.outlineNodes);
     }
     currentPage = snap.currentPage.clamp(1, math.max(1, pageCount));
     selectedThumbPages.clear();
@@ -2377,7 +2466,7 @@ class EditorController extends ChangeNotifier {
       pageCount = inspect.ok ? inspect.pageCount : res.pageCount;
       pageSizes = inspect.ok ? inspect.pageSizes : pageSizes;
       if (inspect.ok) pageRotations = inspect.pageRotations;
-      _remapOfdMetadata((oldIdx) => pageMap[oldIdx]);
+      _remapPageMetadata((oldIdx) => pageMap[oldIdx]);
       viewRotationDeg = 0;
       currentPage = currentPage.clamp(1, pageCount);
       selectedThumbPages.clear();
@@ -2474,7 +2563,7 @@ class EditorController extends ChangeNotifier {
       pageCount = inspect.ok ? inspect.pageCount : res.pageCount;
       pageSizes = inspect.ok ? inspect.pageSizes : pageSizes;
       if (inspect.ok) pageRotations = inspect.pageRotations;
-      _remapOfdMetadata((oldIdx) => oldIdx >= insertAt ? oldIdx + 1 : oldIdx);
+      _remapPageMetadata((oldIdx) => oldIdx >= insertAt ? oldIdx + 1 : oldIdx);
       viewRotationDeg = 0;
       currentPage = insertAt + 1;
       selectedThumbPages.clear();
@@ -2538,7 +2627,7 @@ class EditorController extends ChangeNotifier {
         pageRotations = inspect.pageRotations;
         pageCount = inspect.pageCount;
       }
-      _remapOfdMetadata((oldIdx) => oldToNew[oldIdx] ?? oldIdx);
+      _remapPageMetadata((oldIdx) => oldToNew[oldIdx] ?? oldIdx);
       viewRotationDeg = 0;
       currentPage = toIndex + 1;
       selectedThumbPages.clear();
@@ -2648,7 +2737,7 @@ class EditorController extends ChangeNotifier {
         pageRotations = inspect.pageRotations;
         pageCount = inspect.pageCount;
       }
-      _remapOfdMetadata(
+      _remapPageMetadata(
         (oldIdx) => oldToNewOccurrences[oldIdx]?.firstOrNull ?? oldIdx,
       );
       viewRotationDeg = 0;
@@ -2696,7 +2785,7 @@ class EditorController extends ChangeNotifier {
         pageRotations = inspect.pageRotations;
         pageCount = inspect.pageCount;
       }
-      _remapOfdMetadata((oldIdx) => n - 1 - oldIdx);
+      _remapPageMetadata((oldIdx) => n - 1 - oldIdx);
       viewRotationDeg = 0;
       currentPage = 1;
       selectedThumbPages.clear();
@@ -2830,14 +2919,15 @@ class EditorController extends ChangeNotifier {
     required bool openFolderAfter,
     List<String> tempInputPaths = const [],
   }) async {
-    if (entries.length < 2) return false;
+    if (entries.length < 2 || !_canWriteTarget(targetPath)) return false;
+    flushPendingInlineEdits();
     final ok = await runBusy('正在合并 PDF…', () async {
       final specs = <({String path, List<int>? pages, String? password})>[];
       String? preparedCurrent;
       try {
         for (final e in entries) {
           if (e.isCurrent && hasDocument) {
-            if (annotations.isNotEmpty) {
+            if (annotations.isNotEmpty && preparedCurrent == null) {
               preparedCurrent = await _createWorkingTarget();
               final saveRes = await PdfEngineService.saveWithAnnotations(
                 sourcePath: activeRenderPath!,
@@ -2846,18 +2936,16 @@ class EditorController extends ChangeNotifier {
                 password: password,
                 resolvedImages: imageBytesCache,
               );
-              specs.add((
-                path: saveRes.ok ? preparedCurrent : activeRenderPath!,
-                pages: e.pages,
-                password: password,
-              ));
-            } else {
-              specs.add((
-                path: activeRenderPath!,
-                pages: e.pages,
-                password: password,
-              ));
+              if (!saveRes.ok) {
+                showToast(saveRes.error ?? '合并前写入批注失败', isError: true);
+                return false;
+              }
             }
+            specs.add((
+              path: preparedCurrent ?? activeRenderPath!,
+              pages: e.pages,
+              password: password,
+            ));
           } else {
             specs.add((path: e.path, pages: e.pages, password: e.password));
           }
@@ -2871,7 +2959,9 @@ class EditorController extends ChangeNotifier {
           showToast(res.error ?? '合并失败', isError: true);
           return false;
         }
-        await PlatformFileService.commitSavedDirectory(p.dirname(targetPath));
+        if (!await _commitOutput(p.dirname(targetPath), directory: true)) {
+          return false;
+        }
         await PdfEngineService.logSaved('merge', targetPath);
         if (openFolderAfter && !Platform.isAndroid) {
           await NativeBridge.openFolder(targetPath, select: true);
@@ -2908,22 +2998,22 @@ class EditorController extends ChangeNotifier {
       if (encrypted) showToast('加密文档请先“解密另存为无密副本”后再压缩', isError: true);
       return null;
     }
+    if (!_canWriteTarget(targetPath)) return null;
     flushPendingInlineEdits();
     final res = await runBusy('正在压缩优化 PDF…', () async {
       String compressInput = activeRenderPath!;
       String? preparedTmp;
-      if (annotations.isNotEmpty) {
-        preparedTmp = await _createWorkingTarget();
-        final saveRes = await PdfEngineService.saveWithAnnotations(
-          sourcePath: activeRenderPath!,
-          targetPath: preparedTmp,
-          annotations: annotations,
-          password: password,
-          resolvedImages: imageBytesCache,
-        );
-        if (saveRes.ok) compressInput = preparedTmp;
-      }
       try {
+        if (annotations.isNotEmpty || _needsOutlineWrite) {
+          preparedTmp = await _createWorkingTarget();
+          final saveRes = await writeCurrentPdf(preparedTmp);
+          if (!saveRes.ok) {
+            final error = saveRes.error ?? '压缩前写入批注或书签失败';
+            showToast(error, isError: true);
+            return PdfCompressResult(ok: false, error: error);
+          }
+          compressInput = preparedTmp;
+        }
         final cmp = await PdfEngineService.compressPdf(
           sourcePath: compressInput,
           targetPath: targetPath,
@@ -2935,7 +3025,9 @@ class EditorController extends ChangeNotifier {
           showToast(cmp.error ?? 'PDF 压缩失败', isError: true);
           addProblem('压缩优化', cmp.error ?? 'PDF 压缩失败');
         } else {
-          await PlatformFileService.commitSavedFile(targetPath);
+          if (!await _commitOutput(targetPath)) {
+            return const PdfCompressResult(ok: false, error: '压缩文件写入失败');
+          }
           await PdfEngineService.logSaved('压缩优化', targetPath);
         }
         return cmp;
@@ -2961,6 +3053,7 @@ class EditorController extends ChangeNotifier {
     bool openAfter = true,
   }) async {
     if (!hasDocument || activeRenderPath == null) return false;
+    if (!_canWriteTarget(targetPath)) return false;
     flushPendingInlineEdits();
     final usedPassword =
         (overridePassword != null && overridePassword.isNotEmpty)
@@ -2979,7 +3072,7 @@ class EditorController extends ChangeNotifier {
         addProblem('解密副本', res.error ?? '解密保存失败');
         return false;
       }
-      await PlatformFileService.commitSavedFile(targetPath);
+      if (!await _commitOutput(targetPath)) return false;
       await PdfEngineService.logSaved('解密另存为', targetPath);
       showToast('已生成无密 PDF 副本：${p.basename(targetPath)}');
       return true;
@@ -3051,7 +3144,8 @@ class EditorController extends ChangeNotifier {
     required List<int> pagesZeroBased,
     required bool includeAnnotations,
   }) async {
-    if (!hasDocument) return false;
+    if (!hasDocument || !_canWriteTarget(targetPath)) return false;
+    flushPendingInlineEdits();
     final ok = await runBusy('正在导出 PDF…', () async {
       final res = await PdfEngineService.exportPdfPages(
         sourcePath: activeRenderPath!,
@@ -3067,7 +3161,7 @@ class EditorController extends ChangeNotifier {
         addProblem('导出 PDF', res.error ?? '导出失败');
         return false;
       }
-      await PlatformFileService.commitSavedFile(targetPath);
+      if (!await _commitOutput(targetPath)) return false;
       showToast('已导出：${p.basename(targetPath)}');
       return true;
     });
@@ -3075,7 +3169,8 @@ class EditorController extends ChangeNotifier {
   }
 
   Future<void> exportCurrentPagePng(String targetPath) async {
-    if (!hasDocument) return;
+    if (!hasDocument || !_canWriteTarget(targetPath)) return;
+    flushPendingInlineEdits();
     await runBusy('正在导出当前页图片…', () async {
       final pi = (currentPage - 1).clamp(0, pageCount - 1);
       final sz = pageSizes[pi];
@@ -3099,7 +3194,7 @@ class EditorController extends ChangeNotifier {
         return;
       }
       await AppDataService.atomicWriteBytes(targetPath, res.pngBytes);
-      await PlatformFileService.commitSavedFile(targetPath);
+      if (!await _commitOutput(targetPath)) return;
       showToast('已导出图片：${p.basename(targetPath)}');
     });
   }
@@ -3114,7 +3209,8 @@ class EditorController extends ChangeNotifier {
     bool asJpeg = false,
     int jpegQuality = 90,
   }) async {
-    if (!hasDocument) return;
+    if (!hasDocument || (longMode && !_canWriteTarget(targetPathOrDir))) return;
+    flushPendingInlineEdits();
     final fmtLabel = asJpeg ? 'JPG' : 'PNG';
     await runBusy(
       longMode ? '正在拼接长图…' : '正在导出 ${pagesZeroBased.length} 张 $fmtLabel…',
@@ -3136,7 +3232,7 @@ class EditorController extends ChangeNotifier {
             password: password,
           );
           if (res.ok) {
-            await PlatformFileService.commitSavedFile(targetPathOrDir);
+            if (!await _commitOutput(targetPathOrDir)) return;
             if (res.downscalePercent != null) {
               showToast('页数较多，长图已自动降到 ${res.downscalePercent}% 分辨率并导出');
             } else {
@@ -3161,7 +3257,7 @@ class EditorController extends ChangeNotifier {
             password: password,
           );
           if (res.ok) {
-            await PlatformFileService.commitSavedDirectory(targetPathOrDir);
+            if (!await _commitOutput(targetPathOrDir, directory: true)) return;
             showToast(
               Platform.isAndroid
                   ? '已导出 ${res.savedPaths.length} 张 $fmtLabel'
@@ -3182,6 +3278,7 @@ class EditorController extends ChangeNotifier {
     required String targetPath,
   }) async {
     if (!hasDocument || activeRenderPath == null) return false;
+    if (!_canWriteTarget(targetPath)) return false;
     final ok = await runBusy('正在提取页面纯文本…', () async {
       final txt = await PdfEngineService.extractTextForPages(
         sourcePath: activeRenderPath!,
@@ -3193,7 +3290,7 @@ class EditorController extends ChangeNotifier {
         return false;
       }
       await AppDataService.atomicWriteString(targetPath, txt);
-      await PlatformFileService.commitSavedFile(targetPath);
+      if (!await _commitOutput(targetPath)) return false;
       showToast('已导出文本到 ${p.basename(targetPath)}');
       return true;
     });
@@ -3262,6 +3359,7 @@ class EditorController extends ChangeNotifier {
     bool allowReplaceDirty = false,
     void Function(int done, int total, String name)? onProgress,
   }) async {
+    if (!_canWriteTarget(targetPath)) return false;
     final res = await ImageToPdfService.convert(
       imagePaths: imagePaths,
       targetPath: targetPath,
@@ -3272,7 +3370,7 @@ class EditorController extends ChangeNotifier {
       showToast(res.error ?? '转换失败', isError: true);
       return false;
     }
-    await PlatformFileService.commitSavedFile(targetPath);
+    if (!await _commitOutput(targetPath)) return false;
     if (res.failedFiles.isNotEmpty) {
       addProblem('图片转 PDF', '以下图片已跳过：${res.failedFiles.join("、")}');
     }
@@ -3298,11 +3396,14 @@ class EditorController extends ChangeNotifier {
   }
 
   Future<void> onViewerDocumentChanged(PdfDocument? doc) async {
+    final session = _activeSession;
+    final revision = viewerRevision;
+    bool isCurrent() => !_disposed &&
+        session == _activeSession &&
+        revision == viewerRevision &&
+        identical(doc, activePdfDoc);
     activePdfDoc = doc;
     if (doc == null) {
-      if (!hasCustomOutlines) {
-        outlineNodes = [];
-      }
       notifyListeners();
       return;
     }
@@ -3311,11 +3412,14 @@ class EditorController extends ChangeNotifier {
     } else if (isOfdSource && _ofdOutlines.isNotEmpty) {
       outlineNodes = _convertOfdOutlines(_ofdOutlines, pageCount);
     } else {
+      List<PdfOutlineNode> loaded;
       try {
-        outlineNodes = await doc.loadOutline();
+        loaded = await doc.loadOutline();
       } catch (_) {
-        outlineNodes = [];
+        loaded = [];
       }
+      if (!isCurrent()) return;
+      if (!hasCustomOutlines) outlineNodes = loaded;
     }
     // 若切回已设置临时视图旋转的标签页，自动重新应用其预览旋转角度
     if (viewRotationDeg != 0) {
@@ -3337,13 +3441,15 @@ class EditorController extends ChangeNotifier {
             }
           }
         });
+        if (!isCurrent()) return;
         await doc.reloadPages();
+        if (!isCurrent()) return;
       }
     }
     notifyListeners();
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => _tryApplyPendingRestore(),
-    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (isCurrent()) _tryApplyPendingRestore();
+    });
   }
 
   Future<void> rotateView(int deltaDeg) async {
@@ -3375,24 +3481,35 @@ class EditorController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void onViewerPageChanged(int? page) {
+  void onViewerPageChanged(int? page, {bool debounceHistory = true}) {
     if (page == null || page < 1 || page > pageCount) return;
     if (currentPage == page) return;
     final prev = currentPage;
     currentPage = page;
     _syncActiveTabEntry();
+    final session = _activeSession;
+    session.historyDebounce?.cancel();
     if (!_navigatingHistory) {
-      _historyDebounce?.cancel();
-      _historyDebounce = Timer(const Duration(milliseconds: 700), () {
-        if (_backHistory.isEmpty || _backHistory.last != prev) {
-          _backHistory.add(prev);
-          if (_backHistory.length > 100) _backHistory.removeAt(0);
-          _forwardHistory.clear();
-          notifyListeners();
+      void recordHistory() {
+        final history = session.backHistory;
+        if (history.isEmpty || history.last != prev) {
+          history.add(prev);
+          if (history.length > 100) history.removeAt(0);
         }
-      });
+        session.forwardHistory.clear();
+        if (debounceHistory && session == _activeSession) notifyListeners();
+      }
+
+      if (debounceHistory) {
+        session.historyDebounce = Timer(
+          const Duration(milliseconds: 700),
+          recordHistory,
+        );
+      } else {
+        recordHistory();
+      }
     }
-    if (filePath != null) {
+    if (filePath != null && _sessions.contains(session)) {
       AppDataService.recordRecent(filePath!, page);
     }
     _scheduleSaveSession();
@@ -3402,11 +3519,10 @@ class EditorController extends ChangeNotifier {
   void jumpToPage(int page) {
     if (!hasDocument) return;
     final target = page.clamp(1, pageCount);
+    onViewerPageChanged(target, debounceHistory: false);
     if (viewerController.isReady) {
       viewerController.goToPage(pageNumber: target);
     }
-    currentPage = target;
-    notifyListeners();
   }
 
   void stepPage(int delta) {
@@ -3634,6 +3750,8 @@ class EditorController extends ChangeNotifier {
     required String targetPath,
     required bool asMarkdown,
   }) async {
+    if (!_canWriteTarget(targetPath)) return false;
+    flushPendingInlineEdits();
     try {
       final content = PdfOutlineService.formatAnnotationsExport(
         documentName: displayFileName.isEmpty ? 'document' : displayFileName,
@@ -3641,7 +3759,7 @@ class EditorController extends ChangeNotifier {
         asMarkdown: asMarkdown,
       );
       await AppDataService.atomicWriteString(targetPath, content);
-      await PlatformFileService.commitSavedFile(targetPath);
+      if (!await _commitOutput(targetPath)) return false;
       showToast('已导出批注到 ${p.basename(targetPath)}');
       return true;
     } catch (e) {
@@ -3977,7 +4095,6 @@ class EditorController extends ChangeNotifier {
     _disposed = true;
     _inlineCommitHooks.clear();
     _toastTimer?.cancel();
-    _historyDebounce?.cancel();
     _settingsSaveTimer?.cancel();
     _sessionSaveTimer?.cancel();
     textSearcher.removeListener(_onSearchChanged);

@@ -104,6 +104,11 @@ class MainActivity : FlutterActivity() {
 
       "pickSaveFile" -> startPickSaveFile(call, result)
 
+      "hasSaveTarget" -> {
+        val path = call.argument<String>("path").orEmpty()
+        result.success(safFileTargets.containsKey(normPathKey(path)))
+      }
+
       "commitExportedFile" -> {
         val path = call.argument<String>("path")?.trim().orEmpty()
         commitExportedFile(path, result)
@@ -355,7 +360,7 @@ class MainActivity : FlutterActivity() {
     val key = normPathKey(path)
     val target = safFileTargets[key]
     if (target == null) {
-      result.success(true)
+      result.success(false)
       return
     }
     val srcFile = File(path)
@@ -377,7 +382,9 @@ class MainActivity : FlutterActivity() {
     val key = normPathKey(dirPath)
     val treeUri = safDirTargets[key]
     if (treeUri == null) {
-      result.success(true)
+      // The default app exports directory needs no SAF transfer.
+      val stagingRoot = normPathKey(File(cacheDir, "saf_tree").path)
+      result.success(!key.startsWith(stagingRoot + File.separator))
       return
     }
     val srcDir = File(dirPath)

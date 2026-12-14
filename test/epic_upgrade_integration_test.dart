@@ -13,6 +13,7 @@ import 'package:pdf_editor_flutter/models/annotation_model.dart';
 import 'package:pdf_editor_flutter/models/app_settings.dart';
 import 'package:pdf_editor_flutter/services/export_and_print_service.dart';
 import 'package:pdf_editor_flutter/services/image_to_pdf_service.dart';
+import 'package:pdf_editor_flutter/services/native_bridge.dart';
 import 'package:pdf_editor_flutter/services/pdf_engine_service.dart';
 import 'package:pdf_editor_flutter/services/pdf_outline_service.dart';
 import 'package:pdf_editor_flutter/services/recent_and_log_service.dart';
@@ -238,6 +239,169 @@ void main() {
     await ctrl.closeTabSession(pathB);
     expect(p.normalize(ctrl.filePath!), equals(p.normalize(pathA)));
     expect(ctrl.openTabs.length, 1);
+  });
+
+  Future<String> createTwoPagePdf(String name) async {
+    final doc = pw.Document()
+      ..addPage(pw.Page(build: (_) => pw.Text('$name first')))
+      ..addPage(pw.Page(build: (_) => pw.Text('$name second')));
+    final file = File(p.join(tempDir.path, '$name.pdf'));
+    await file.writeAsBytes(await doc.save());
+    return file.path;
+  }
+
+  test('Concurrent open requests share one session per path', () async {
+    final first = await createTwoPagePdf('first');
+    final second = await createTwoPagePdf('second');
+    final ctrl = EditorController();
+    addTearDown(ctrl.dispose);
+    final results = await Future.wait([
+      ctrl.openDocument(first),
+      ctrl.openDocument(second),
+      ctrl.openDocument(first),
+    ]);
+    expect(results, everyElement(isTrue));
+    expect(ctrl.effectiveTabs, hasLength(2));
+    expect(ctrl.filePath, first);
+    await ctrl.closeTabSession(first);
+    await ctrl.closeTabSession(second);
+    expect(ctrl.hasDocument, isFalse);
+  });
+
+  test('Save As detaches the new tab from the original file', () async {
+    final original = await createTwoPagePdf('original');
+    final copy = p.join(tempDir.path, 'copy.pdf');
+    final ctrl = EditorController();
+    addTearDown(ctrl.dispose);
+    expect(await ctrl.openDocument(original), isTrue);
+    expect(await ctrl.saveDocument(saveAsPath: copy), isTrue);
+    await File(original).delete();
+    await ctrl.deletePages([0]);
+    expect(await ctrl.saveDocument(), isTrue);
+    expect((await PdfEngineService.inspectDocument(copy)).pageCount, 1);
+  });
+
+  test('Image annotations survive removal of the original PNG and resaving', () async {
+    final path = await createTwoPagePdf('images');
+    final source = File(p.join(tempDir.path, 'stamp.png'));
+    await source.writeAsBytes(_makeLogoPngBytes(32, 16));
+    final ctrl = EditorController();
+    addTearDown(ctrl.dispose);
+    expect(await ctrl.openDocument(path), isTrue);
+    ctrl.addAnnotation(PdfAnnotationItem(
+      id: 'stamp',
+      imgId: 'stamp-image',
+      refPath: source.path,
+      kind: AnnotationKind.image,
+      page: 0,
+      bbox: const PdfRectBox(70, 70, 80, 160),
+      rotate: 90,
+      color: '#000000',
+      opacity: 1,
+      createdAt: 1,
+    ));
+    ctrl.addOutlineBookmark(title: 'Stamp', pageNumber: 1);
+    expect(await ctrl.saveDocument(), isTrue);
+    await source.delete();
+    for (var i = 0; i < 2; i++) {
+      await ctrl.closeCurrentDocument();
+      expect(await ctrl.openDocument(path), isTrue);
+      final bytes = ctrl.imageBytesCache['stamp-image'];
+      expect(bytes, isNotNull);
+      final image = img.decodePng(bytes!)!;
+      expect((image.width, image.height), (32, 16));
+      expect(image.getPixel(2, 2).a, closeTo(200, 2));
+      expect(image.getPixel(2, 2).r, closeTo(220, 3));
+      expect(await ctrl.saveDocument(), isTrue);
+    }
+  });
+
+  test('Android storage channel failures are reported as failed writes', () async {
+    const channel = MethodChannel('pdf_editor_flutter/native');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'commitExportedFile') {
+        throw PlatformException(code: 'denied');
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    expect(await NativeBridge.commitExportedFile('file.pdf'), isFalse);
+    expect(await NativeBridge.commitExportedDirectory('folder'), isFalse);
+    expect(await NativeBridge.hasSaveTarget('file.pdf'), isFalse);
+  });
+
+  test('Save As protects other tabs and handles a failed destination', () async {
+    final first = await createTwoPagePdf('first');
+    final second = await createTwoPagePdf('second');
+    final before = await File(first).readAsBytes();
+    final ctrl = EditorController();
+    addTearDown(ctrl.dispose);
+    expect(await ctrl.openDocument(first), isTrue);
+    ctrl.addOutlineBookmark(title: 'First', pageNumber: 1);
+    expect(await ctrl.openDocument(second), isTrue);
+    ctrl.addOutlineBookmark(title: 'Second', pageNumber: 2);
+    expect(await ctrl.saveDocument(saveAsPath: first), isFalse);
+    expect(await File(first).readAsBytes(), before);
+    expect(ctrl.effectiveTabs, hasLength(2));
+    final blocked = p.join(tempDir.path, 'folder.pdf');
+    await Directory(blocked).create();
+    expect(await ctrl.saveDocument(saveAsPath: blocked), isFalse);
+    expect(ctrl.isBusy, isFalse);
+    expect(ctrl.dirtySessions, hasLength(2));
+    expect(ctrl.filePath, second);
+    expect(ctrl.toastIsError, isTrue);
+    expect(await ctrl.saveDocument(), isTrue);
+    expect(ctrl.isSessionDirty(first), isTrue);
+  });
+
+  test('Nested bookmarks follow page edits, undo and repeated saves', () async {
+    final path = await createTwoPagePdf('bookmarks');
+    final ctrl = EditorController();
+    addTearDown(ctrl.dispose);
+    expect(await ctrl.openDocument(path), isTrue);
+    ctrl.addOutlineBookmark(title: 'Parent', pageNumber: 1);
+    ctrl.addOutlineBookmark(title: 'Child', pageNumber: 2, parentPath: [0]);
+    await ctrl.insertBlankPageAfter(0);
+    expect(ctrl.outlineNodes.single.children.single.dest?.pageNumber, 3);
+    await ctrl.undo();
+    expect(ctrl.outlineNodes.single.children.single.dest?.pageNumber, 2);
+    await ctrl.redo();
+    expect(await ctrl.saveDocument(), isTrue);
+    final preview = await PdfDocument.openFile(ctrl.activeRenderPath!);
+    try {
+      await ctrl.onViewerDocumentChanged(preview);
+      expect(ctrl.outlineNodes.single.children.single.dest?.pageNumber, 3);
+    } finally {
+      await preview.dispose();
+    }
+    expect(await ctrl.saveDocument(), isTrue);
+    final saved = await PdfDocument.openFile(path);
+    try {
+      final nodes = await saved.loadOutline();
+      expect(nodes.single.children.single.dest?.pageNumber, 3);
+    } finally {
+      await saved.dispose();
+    }
+  });
+
+  test('Delayed navigation history belongs to the tab that changed page', () async {
+    final first = await createTwoPagePdf('history');
+    final second = await createTwoPagePdf('other');
+    final ctrl = EditorController();
+    addTearDown(ctrl.dispose);
+    await ctrl.openDocument(second);
+    await ctrl.openDocument(first);
+    ctrl.onViewerPageChanged(2);
+    await ctrl.switchToTab(second);
+    await Future<void>.delayed(const Duration(milliseconds: 750));
+    expect(ctrl.canGoBack, isFalse);
+    await ctrl.switchToTab(first);
+    expect(ctrl.canGoBack, isTrue);
+    ctrl.goBack();
+    expect(ctrl.currentPage, 1);
+    ctrl.goForward();
+    expect(ctrl.currentPage, 2);
   });
 
   test('3. Hybrid Redaction physically removes target text while keeping public text',

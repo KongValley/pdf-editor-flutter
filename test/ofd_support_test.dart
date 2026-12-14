@@ -273,6 +273,14 @@ void main() {
     expect(ctrl.isOfdSource, isFalse);
     expect(await File(ofdPath).readAsBytes(), equals(originalBytes));
     expect(await ctrl.saveDocument(), isTrue);
+    final exported = await PdfDocument.openFile(outPdf);
+    try {
+      final bookmarks = await exported.loadOutline();
+      expect(bookmarks.first.title, '一、总体要求');
+      expect(bookmarks.last.dest?.pageNumber, 2);
+    } finally {
+      await exported.dispose();
+    }
   });
 
   test('structured GM/T 0031 v4 parsing ignores X.509 certificate values', () {

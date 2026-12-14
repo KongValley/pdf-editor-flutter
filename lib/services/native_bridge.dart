@@ -305,16 +305,26 @@ class NativeBridge {
     }
   }
 
-  /// Android SAF 保存：将写入本地暂存路径的文件提交同步到用户选定的 content:// 目标；
-  /// 在非 SAF 路径或桌面端无害返回 true。
+  static Future<bool> hasSaveTarget(String path) async {
+    try {
+      return await _channel.invokeMethod<bool>('hasSaveTarget', {
+            'path': path,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 将暂存文件提交到用户选定的 Android SAF 目标。
   static Future<bool> commitExportedFile(String path) async {
     try {
       return await _channel.invokeMethod<bool>('commitExportedFile', {
             'path': path,
           }) ??
-          true;
+          false;
     } catch (_) {
-      return true;
+      return false;
     }
   }
 
@@ -333,9 +343,9 @@ class NativeBridge {
       return await _channel.invokeMethod<bool>('commitExportedDirectory', {
             'dirPath': dirPath,
           }) ??
-          true;
+          false;
     } catch (_) {
-      return true;
+      return false;
     }
   }
 

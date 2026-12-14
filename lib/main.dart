@@ -242,8 +242,9 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     if (!mounted) {
       return true;
     }
-    widget.controller.flushPendingInlineEdits();
     final ctrl = widget.controller;
+    if (ctrl.isBusy || ctrl.loading || _closingDocumentTab) return false;
+    ctrl.flushPendingInlineEdits();
     final dirtyList = ctrl.dirtySessions;
     await AppDataService.log('info', 'lifecycle', '收到窗口关闭请求', {
       'dirty': ctrl.anySessionDirty,
@@ -268,7 +269,7 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     for (final item in itemsToCheck) {
       if (!mounted) return false;
       if (item.path.isNotEmpty && !ctrl.isTabActive(item.path)) {
-        await ctrl.switchToTab(item.path);
+        if (!await ctrl.switchToTab(item.path)) return false;
       }
       if (!mounted) return false;
       final choice = await showUnsavedChangesDialog(
@@ -637,6 +638,7 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
   Future<void> _handleCloseTab(String path) async {
     final ctrl = widget.controller;
     if (_closingDocumentTab || ctrl.isBusy || ctrl.loading) return;
+    if (ctrl.isTabActive(path)) ctrl.flushPendingInlineEdits();
     if (!ctrl.isSessionDirty(path)) {
       await ctrl.closeTabSession(path);
       return;
@@ -645,7 +647,7 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     _closingDocumentTab = true;
     try {
       if (!ctrl.isTabActive(path)) {
-        await ctrl.switchToTab(path);
+        if (!await ctrl.switchToTab(path)) return;
       }
       if (!await _confirmDiscardIfDirty(
             promptMessage: '该标签文档有未保存的批注或页面修改，关闭标签将丢失这些更改。是否先保存？',
@@ -653,7 +655,8 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
           !mounted) {
         return;
       }
-      await ctrl.closeTabSession(path);
+      // OFD 转 PDF 或首次在 Android 保存后，标签路径会改变。
+      await ctrl.closeTabSession(ctrl.filePath!);
     } finally {
       _closingDocumentTab = false;
     }
@@ -790,36 +793,9 @@ class _PdfEditorShellState extends State<PdfEditorShell> {
     );
   }
 
-  Future<bool> _handleSave() async {
-    final ctrl = widget.controller;
-    if (!ctrl.hasDocument) return false;
-    ctrl.flushPendingInlineEdits();
-    if (ctrl.isOfdSource) {
-      ctrl.showToast('OFD 原文件只读保护中，将另存为 PDF（原电子签章不受影响）');
-      return _handleSaveAs();
-    }
-    return await ctrl.saveDocument();
-  }
+  Future<bool> _handleSave() => widget.controller.saveFromUi();
 
-  Future<bool> _handleSaveAs() async {
-    final ctrl = widget.controller;
-    if (!ctrl.hasDocument) return false;
-    ctrl.flushPendingInlineEdits();
-    if (ctrl.encrypted) {
-      ctrl.showToast('加密 PDF 无法重写入新文件，请选择支持解密的源文件', isError: true);
-      return false;
-    }
-    final outPath = await NativeBridge.pickSaveFile(
-      dialogTitle: '另存为 PDF',
-      fileName: ctrl.isOfdSource
-          ? '${ctrl.fileStem}.pdf'
-          : '${ctrl.fileStem}_edited.pdf',
-      filterLabel: 'PDF 文档 (*.pdf)',
-      ext: 'pdf',
-    );
-    if (outPath == null || outPath.trim().isEmpty) return false;
-    return await ctrl.saveDocument(saveAsPath: outPath);
-  }
+  Future<bool> _handleSaveAs() => widget.controller.saveFromUi(saveAs: true);
 
   Future<void> _handleExportCurrentPng() async {
     final ctrl = widget.controller;

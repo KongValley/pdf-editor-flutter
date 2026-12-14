@@ -36,6 +36,7 @@ class PdfInspectResult {
     this.pageSizes = const [],
     this.pageRotations = const [],
     this.annotations = const [],
+    this.annotationImages = const {},
     this.permissions = -1,
     this.securityRevision = -1,
   });
@@ -47,6 +48,7 @@ class PdfInspectResult {
   final List<({double w, double h})> pageSizes;
   final List<int> pageRotations;
   final List<PdfAnnotationItem> annotations;
+  final Map<String, Uint8List> annotationImages;
   final int permissions;
   final int securityRevision;
 }
@@ -144,14 +146,19 @@ class PdfEngineService {
   static Future<PdfInspectResult> inspectDocument(
     String filePath, {
     String? password,
+    bool loadAnnotationImages = false,
   }) {
     return PdfrxEntryFunctions.instance.compute(
-      (msg) => _inspectDocumentSync(msg.path, msg.password),
-      (path: filePath, password: password),
+      (msg) => _inspectDocumentSync(msg.path, msg.password, msg.images),
+      (path: filePath, password: password, images: loadAnnotationImages),
     );
   }
 
-  static PdfInspectResult _inspectDocumentSync(String filePath, String? password) {
+  static PdfInspectResult _inspectDocumentSync(
+    String filePath,
+    String? password,
+    bool loadAnnotationImages,
+  ) {
     final fp = _getPdfium();
     return using((arena) {
       final pathPtr = filePath.toNativeUtf8(allocator: arena).cast<Char>();
@@ -178,6 +185,7 @@ class PdfEngineService {
         final sizes = <({double w, double h})>[];
         final rotations = <int>[];
         final annots = <PdfAnnotationItem>[];
+        final images = <String, Uint8List>{};
         final wPtr = arena<Double>();
         final hPtr = arena<Double>();
 
@@ -205,7 +213,14 @@ class PdfEngineService {
                 if (fp.FPDFAnnot_HasKey(annot, keyPtr) == 0) continue;
                 final rawBytes = _readAnnotRawWchars(fp, annot, keyPtr);
                 final parsed = _decodePdEditorData(rawBytes, i);
-                if (parsed != null) annots.add(parsed);
+                if (parsed == null) continue;
+                annots.add(parsed);
+                if (loadAnnotationImages &&
+                    parsed.kind == AnnotationKind.image &&
+                    !images.containsKey(parsed.imgId)) {
+                  final bytes = _readAnnotationImage(fp, doc, page, annot);
+                  if (bytes != null) images[parsed.imgId] = bytes;
+                }
               } finally {
                 fp.FPDFPage_CloseAnnot(annot);
               }
@@ -222,6 +237,7 @@ class PdfEngineService {
           pageSizes: sizes,
           pageRotations: rotations,
           annotations: annots,
+          annotationImages: images,
           permissions: permissions,
           securityRevision: securityRevision,
         );
@@ -229,6 +245,59 @@ class PdfEngineService {
         fp.FPDF_CloseDocument(doc);
       }
     });
+  }
+
+  // 在只参与检查的 PDF 句柄上按原始像素尺寸读取图片，透明蒙版由 PDFium 合成。
+  // 绘制时会重新应用批注的旋转、位置与缩放，因此这里去除外观矩阵。
+  static Uint8List? _readAnnotationImage(
+    pdfium.PDFium fp,
+    pdfium.FPDF_DOCUMENT doc,
+    pdfium.FPDF_PAGE page,
+    pdfium.FPDF_ANNOTATION annot,
+  ) {
+    final count = fp.FPDFAnnot_GetObjectCount(annot);
+    for (var i = 0; i < count; i++) {
+      final object = fp.FPDFAnnot_GetObject(annot, i);
+      if (object == nullptr ||
+          fp.FPDFPageObj_GetType(object) != pdfium.FPDF_PAGEOBJ_IMAGE) {
+        continue;
+      }
+      return using((arena) {
+        final w = arena<UnsignedInt>();
+        final h = arena<UnsignedInt>();
+        if (fp.FPDFImageObj_GetImagePixelSize(object, w, h) == 0 ||
+            w.value == 0 || h.value == 0 ||
+            w.value * h.value > 32000000) {
+          return null;
+        }
+        final matrix = arena<pdfium.FS_MATRIX>();
+        matrix.ref.a = w.value.toDouble();
+        matrix.ref.d = h.value.toDouble();
+        if (fp.FPDFPageObj_SetMatrix(object, matrix) == 0) return null;
+        final bmp = fp.FPDFImageObj_GetRenderedBitmap(doc, page, object);
+        if (bmp == nullptr) return null;
+        try {
+          final width = fp.FPDFBitmap_GetWidth(bmp);
+          final height = fp.FPDFBitmap_GetHeight(bmp);
+          final stride = fp.FPDFBitmap_GetStride(bmp);
+          final pixels = fp.FPDFBitmap_GetBuffer(bmp).cast<Uint8>();
+          if (pixels == nullptr || fp.FPDFBitmap_GetFormat(bmp) != pdfium.FPDFBitmap_BGRA) {
+            return null;
+          }
+          final image = img.Image.fromBytes(
+            width: width,
+            height: height,
+            bytes: pixels.asTypedList(stride * height).buffer,
+            rowStride: stride,
+            order: img.ChannelOrder.bgra,
+          );
+          return img.encodePng(image, level: 1);
+        } finally {
+          fp.FPDFBitmap_Destroy(bmp);
+        }
+      });
+    }
+    return null;
   }
 
   /// 读取 PDFium 注解字符串字段原始 UTF-16 code units
@@ -414,13 +483,11 @@ class PdfEngineService {
         }
       }
       if (raw == null) {
-        warnings.add('图片注释丢失（找不到文件：${ann.refPath}）');
-        continue;
+        return PdfOpSaveResult(ok: false, error: '找不到第 ${ann.page + 1} 页的图片批注，请重新插入图片');
       }
       final decoded = img.decodeImage(raw);
       if (decoded == null) {
-        warnings.add('无法解码图片注释：${ann.refPath}');
-        continue;
+        return PdfOpSaveResult(ok: false, error: '无法解码第 ${ann.page + 1} 页的图片批注');
       }
       final rgba = decoded.convert(numChannels: 4);
       final bgra = Uint8List(rgba.width * rgba.height * 4);

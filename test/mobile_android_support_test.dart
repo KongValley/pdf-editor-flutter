@@ -287,23 +287,25 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('AppBrandLogo renders vector poster mark across sizes and platform assets exist',
+  testWidgets('AppBrandLogo renders Glass Folios P across color, background and monochrome variants',
       (WidgetTester tester) async {
     await tester.pumpWidget(
       const MaterialApp(
         home: Scaffold(
-          body: Row(
+          body: Wrap(
             children: [
               AppBrandLogo(size: 19),
               AppBrandLogo(size: 46),
               AppBrandLogo(size: 128, foregroundScale: 0.72),
+              AppBrandLogo(size: 64, drawBackground: true),
+              AppBrandLogo(size: 64, monochromeColor: Colors.black),
             ],
           ),
         ),
       ),
     );
     await tester.pump();
-    expect(find.byType(AppBrandLogo), findsNWidgets(3));
+    expect(find.byType(AppBrandLogo), findsNWidgets(5));
     expect(tester.takeException(), isNull);
 
     expect(

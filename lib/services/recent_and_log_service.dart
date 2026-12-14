@@ -288,7 +288,7 @@ class AppDataService {
     } catch (_) {}
   }
 
-  static String _normPath(String path) => p.normalize(path).toLowerCase();
+  static String _normPath(String path) => p.canonicalize(path);
 
   static Future<void> atomicWriteString(String targetPath, String content) async {
     await atomicWriteBytes(targetPath, utf8.encode(content));
@@ -305,12 +305,7 @@ class AppDataService {
     final tmpFile = File(tmpPath);
     try {
       await tmpFile.writeAsBytes(bytes, flush: true);
-      try {
-        await tmpFile.rename(targetPath);
-      } catch (_) {
-        // Windows 上若目标存在或跨权限，拷贝覆盖后删临时文件
-        await tmpFile.copy(targetPath);
-      }
+      await tmpFile.rename(targetPath);
     } finally {
       if (tmpFile.existsSync()) {
         await tmpFile.delete().catchError((_) => tmpFile);

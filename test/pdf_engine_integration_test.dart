@@ -778,7 +778,8 @@ void main() {
     );
     expect(scrollableState.position.pixels, equals(0.0));
 
-    ctrl.jumpToPage(11);
+    // 跳页会写入最近阅读位置，需与打开文档一样在真实异步环境中执行。
+    await tester.runAsync(() async => ctrl.jumpToPage(11));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
     expect(scrollableState.position.pixels, greaterThan(1000.0));

@@ -1446,8 +1446,8 @@ Future<void> showAboutSelfCheckDialog(
             ),
             title: '关于与环境自检',
             subtitle: Platform.isAndroid
-                ? 'PDF 编辑器 v2.5.0（Flutter + PDFium 移动版）'
-                : 'PDF 编辑器 v2.5.0（Flutter + PDFium 原生桌面版）',
+                ? 'PDF 编辑器 v2.5.1（Flutter + PDFium 移动版）'
+                : 'PDF 编辑器 v2.5.1（Flutter + PDFium 原生桌面版）',
             onClose: () => Navigator.of(ctx).pop(),
           ),
           content: SizedBox(

@@ -1,33 +1,45 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
-/// 海报风格 PDF / OFD 编辑器品牌色板与矢量徽标组件。
-class AppPosterLogoPalette {
-  AppPosterLogoPalette._();
+/// 极简科技风格（Glass Folios P + Coral Dot）品牌色板。
+class AppLogoPalette {
+  AppLogoPalette._();
 
-  static const Color navy = Color(0xFF091B3E);
-  static const Color shadow = Color(0xFF051129);
-  static const Color cobalt = Color(0xFF146AE9);
-  static const Color paper = Color(0xFFF6F8FC);
-  static const Color vermilion = Color(0xFFE0143D);
-  static const Color amber = Color(0xFFF59E0B);
+  static const Color porcelainBg = Color(0xFFF5F7FC);
+  static const Color obsidianBg = Color(0xFF0D111D);
+
+  static const Color violetStart = Color(0xFF8B5CF6);
+  static const Color indigoEnd = Color(0xFF4F46E5);
+
+  static const Color cyanStart = Color(0xE622D3EE);
+  static const Color cobaltEnd = Color(0xF22563EB);
+
+  static const Color coralStart = Color(0xFFFF7A45);
+  static const Color coralEnd = Color(0xFFF43F5E);
+
+  static const Color markWhite = Color(0xFFFFFFFF);
 }
 
-/// 海报风格 PDF 编辑器应用图标与 UI 品牌徽标（纯矢量 `CustomPaint` 实现）。
+/// PDF 编辑器极简科技彩色品牌徽标（`256x256` 基准坐标系纯矢量 `CustomPaint`）。
 class AppBrandLogo extends StatelessWidget {
   const AppBrandLogo({
     super.key,
     this.size = 48,
     this.borderRadius,
     this.foregroundScale = 1.0,
-    this.drawBackground = true,
+    this.drawBackground = false,
+    this.backgroundColor,
+    this.monochromeColor,
   });
 
   final double size;
   final BorderRadius? borderRadius;
   final double foregroundScale;
   final bool drawBackground;
+  final Color? backgroundColor;
+  final Color? monochromeColor;
 
   @override
   Widget build(BuildContext context) {
@@ -41,6 +53,8 @@ class AppBrandLogo extends StatelessWidget {
           painter: AppLogoPainter(
             foregroundScale: foregroundScale,
             drawBackground: drawBackground,
+            backgroundColor: backgroundColor,
+            monochromeColor: monochromeColor,
           ),
         ),
       ),
@@ -48,15 +62,23 @@ class AppBrandLogo extends StatelessWidget {
   }
 }
 
-/// 基于海报原稿提炼的 100x100 基准坐标系纯矢量绘制器。
+/// 绘制「双层半透玻璃页 + 倾斜几何 P + 珊瑚点缀」品牌图形，支持彩色与单色镂空变体。
 class AppLogoPainter extends CustomPainter {
   const AppLogoPainter({
     this.foregroundScale = 1.0,
-    this.drawBackground = true,
+    this.drawBackground = false,
+    this.backgroundColor,
+    this.monochromeColor,
   });
 
   final double foregroundScale;
   final bool drawBackground;
+  final Color? backgroundColor;
+  final Color? monochromeColor;
+
+  static const double _degToRad = math.pi / 180.0;
+  static const Offset _dotCenter = Offset(174, 176);
+  static const double _dotRadius = 11.0;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -67,124 +89,169 @@ class AppLogoPainter extends CustomPainter {
 
     canvas.save();
     canvas.translate(dx, dy);
-    canvas.scale(side / 100.0, side / 100.0);
+    canvas.scale(side / 256.0, side / 256.0);
 
     if (drawBackground) {
-      _paintPosterBackdrop(canvas);
+      canvas.drawRect(
+        const Rect.fromLTWH(0, 0, 256, 256),
+        Paint()..color = backgroundColor ?? AppLogoPalette.porcelainBg,
+      );
     }
 
     canvas.save();
     if ((foregroundScale - 1.0).abs() > 1e-4) {
-      canvas.translate(50.0, 50.0);
+      canvas.translate(128.0, 128.0);
       canvas.scale(foregroundScale, foregroundScale);
-      canvas.translate(-50.0, -50.0);
+      canvas.translate(-128.0, -128.0);
     }
-    _paintPosterForeground(canvas);
-    canvas.restore();
+    canvas.translate(-2.0, 0.0);
 
+    if (monochromeColor != null) {
+      _paintMonochrome(canvas, monochromeColor!);
+    } else {
+      _paintColor(canvas);
+    }
+
+    canvas.restore();
     canvas.restore();
   }
 
-  void _paintPosterBackdrop(Canvas canvas) {
-    final topLeftNavy = Path()
-      ..moveTo(0, 0)
-      ..lineTo(100, 0)
-      ..lineTo(0, 100)
+  static Path _buildLetterPPath() {
+    return Path()
+      ..fillType = PathFillType.evenOdd
+      ..moveTo(124, 102)
+      ..arcToPoint(
+        const Offset(133, 93),
+        radius: const Radius.circular(9),
+      )
+      ..lineTo(160, 93)
+      ..arcToPoint(
+        const Offset(160, 147),
+        radius: const Radius.circular(27),
+      )
+      ..lineTo(142, 147)
+      ..lineTo(142, 179)
+      ..arcToPoint(
+        const Offset(124, 179),
+        radius: const Radius.circular(9),
+      )
+      ..close()
+      ..moveTo(142, 110)
+      ..lineTo(142, 130)
+      ..lineTo(158, 130)
+      ..arcToPoint(
+        const Offset(158, 110),
+        radius: const Radius.circular(10),
+        clockwise: false,
+      )
       ..close();
-    canvas.drawPath(topLeftNavy, Paint()..color = AppPosterLogoPalette.navy);
-
-    final bottomRightCobalt = Path()
-      ..moveTo(100, 0)
-      ..lineTo(100, 100)
-      ..lineTo(0, 100)
-      ..close();
-    canvas.drawPath(
-      bottomRightCobalt,
-      Paint()..color = AppPosterLogoPalette.cobalt,
-    );
   }
 
-  void _paintPosterForeground(Canvas canvas) {
-    // 1. 文档主体轮廓与硬边偏移海报投影
-    Path buildSheetPath(double ox, double oy) => Path()
-      ..moveTo(20.0 + ox, 12.5 + oy)
-      ..lineTo(60.0 + ox, 12.5 + oy)
-      ..lineTo(77.5 + ox, 30.0 + oy)
-      ..lineTo(77.5 + ox, 87.5 + oy)
-      ..lineTo(20.0 + ox, 87.5 + oy)
-      ..close();
-
-    canvas.drawPath(
-      buildSheetPath(4.2, 5.0),
-      Paint()..color = AppPosterLogoPalette.shadow,
-    );
-    canvas.drawPath(
-      buildSheetPath(0.0, 0.0),
-      Paint()..color = AppPosterLogoPalette.paper,
-    );
-
-    // 2. 右上角朱红几何折角
-    final redFold = Path()
-      ..moveTo(60.0, 12.5)
-      ..lineTo(77.5, 30.0)
-      ..lineTo(60.0, 30.0)
-      ..close();
-    canvas.drawPath(redFold, Paint()..color = AppPosterLogoPalette.vermilion);
-
-    // 3. 左下海报横栏与三层同心方印（呼应排版线与 PDF/OFD 签章）
-    canvas.drawRect(
-      const Rect.fromLTWH(26.0, 58.6, 17.5, 2.8),
-      Paint()..color = AppPosterLogoPalette.navy,
-    );
-
-    const cx = 34.75;
-    const cy = 72.75;
-    final sealPaint = Paint()
-      ..color = AppPosterLogoPalette.vermilion
-      ..style = PaintingStyle.stroke;
-
-    sealPaint.strokeWidth = 2.0;
-    canvas.drawRect(
-      Rect.fromCenter(center: const Offset(cx, cy), width: 15.5, height: 15.5),
-      sealPaint,
-    );
-    sealPaint.strokeWidth = 1.9;
-    canvas.drawRect(
-      Rect.fromCenter(center: const Offset(cx, cy), width: 8.6, height: 8.6),
-      sealPaint,
-    );
-    canvas.drawRect(
-      Rect.fromCenter(center: const Offset(cx, cy), width: 3.1, height: 3.1),
-      Paint()..color = AppPosterLogoPalette.vermilion,
-    );
-
-    // 4. 45° 斜切琥珀金钢笔尖（负空间切出笔孔与笔缝）
+  void _paintColor(Canvas canvas) {
+    // 1. 底层左倾 (-10°) 紫靛渐变玻璃卡片
     canvas.save();
-    canvas.translate(49.2, 81.8);
-    canvas.rotate(-math.pi / 4);
+    canvas.translate(106.0, 115.0);
+    canvas.rotate(-10.0 * _degToRad);
+    canvas.translate(-106.0, -115.0);
 
-    final nibOuter = Path()
-      ..moveTo(0.0, 0.0)
-      ..lineTo(11.5, -8.4)
-      ..lineTo(19.0, -5.8)
-      ..lineTo(19.0, 5.8)
-      ..lineTo(11.5, 8.4)
+    final backRect = RRect.fromRectAndRadius(
+      const Rect.fromLTWH(44, 34, 124, 162),
+      const Radius.circular(28),
+    );
+    final backPaint = Paint()
+      ..shader = ui.Gradient.linear(
+        const Offset(38, 30),
+        const Offset(174, 206),
+        const [
+          AppLogoPalette.violetStart,
+          AppLogoPalette.indigoEnd,
+        ],
+      );
+    canvas.drawRRect(backRect, backPaint);
+    canvas.restore();
+
+    // 2. 前层右倾 (+8°) 半透冰青钴蓝玻璃卡片 + 纯白几何 P + 珊瑚橙点缀
+    canvas.save();
+    canvas.translate(156.0, 143.0);
+    canvas.rotate(8.0 * _degToRad);
+    canvas.translate(-156.0, -143.0);
+
+    final frontRect = RRect.fromRectAndRadius(
+      const Rect.fromLTWH(94, 62, 124, 162),
+      const Radius.circular(28),
+    );
+    final frontPaint = Paint()
+      ..shader = ui.Gradient.linear(
+        const Offset(94, 62),
+        const Offset(222, 224),
+        const [
+          AppLogoPalette.cyanStart,
+          AppLogoPalette.cobaltEnd,
+        ],
+      );
+    canvas.drawRRect(frontRect, frontPaint);
+    canvas.drawPath(_buildLetterPPath(), Paint()..color = AppLogoPalette.markWhite);
+
+    final dotPaint = Paint()
+      ..shader = ui.Gradient.linear(
+        const Offset(163, 165),
+        const Offset(185, 187),
+        const [
+          AppLogoPalette.coralStart,
+          AppLogoPalette.coralEnd,
+        ],
+      );
+    canvas.drawCircle(_dotCenter, _dotRadius, dotPaint);
+
+    canvas.restore();
+  }
+
+  void _paintMonochrome(Canvas canvas, Color color) {
+    final fillPaint = Paint()..color = color;
+
+    // 底层单色切槽轮廓
+    final backNotched = Path()
+      ..moveTo(38, 70)
+      ..arcToPoint(const Offset(60, 40), radius: const Radius.circular(26))
+      ..lineTo(138, 28)
+      ..arcToPoint(const Offset(168, 50), radius: const Radius.circular(26))
+      ..lineTo(170, 64)
+      ..lineTo(116, 74)
+      ..arcToPoint(
+        const Offset(85, 117),
+        radius: const Radius.circular(38),
+        clockwise: false,
+      )
+      ..lineTo(100, 198)
+      ..lineTo(86, 200)
+      ..arcToPoint(const Offset(56, 178), radius: const Radius.circular(26))
       ..close();
-    final nibCutout = Path()
-      ..addOval(Rect.fromCircle(center: const Offset(9.8, 0.0), radius: 2.1))
-      ..addRect(const Rect.fromLTRB(-0.4, -0.78, 9.8, 0.78));
-    final nibFinal =
-        Path.combine(PathOperation.difference, nibOuter, nibCutout);
+    canvas.drawPath(backNotched, fillPaint);
 
-    final amberPaint = Paint()..color = AppPosterLogoPalette.amber;
-    canvas.drawPath(nibFinal, amberPaint);
-    canvas.drawRect(const Rect.fromLTRB(21.4, -4.4, 60.5, 4.4), amberPaint);
+    // 前层单色卡片（以 evenodd 真实挖空几何 P 与焦点圆点）
+    canvas.save();
+    canvas.translate(156.0, 143.0);
+    canvas.rotate(8.0 * _degToRad);
+    canvas.translate(-156.0, -143.0);
 
+    final frontShell = Path()
+      ..fillType = PathFillType.evenOdd
+      ..addRRect(
+        RRect.fromRectAndRadius(
+          const Rect.fromLTWH(94, 62, 124, 162),
+          const Radius.circular(28),
+        ),
+      )
+      ..addPath(_buildLetterPPath(), Offset.zero)
+      ..addOval(Rect.fromCircle(center: _dotCenter, radius: _dotRadius));
+    canvas.drawPath(frontShell, fillPaint);
     canvas.restore();
   }
 
   @override
   bool shouldRepaint(covariant AppLogoPainter oldDelegate) =>
       oldDelegate.foregroundScale != foregroundScale ||
-      oldDelegate.drawBackground != drawBackground;
+      oldDelegate.drawBackground != drawBackground ||
+      oldDelegate.backgroundColor != backgroundColor ||
+      oldDelegate.monochromeColor != monochromeColor;
 }

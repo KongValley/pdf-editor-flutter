@@ -8,7 +8,6 @@ import 'package:pdfrx/pdfrx.dart';
 
 import '../../models/annotation_model.dart';
 import '../../services/native_bridge.dart';
-import '../../services/pdf_engine_service.dart';
 import '../../state/editor_controller.dart';
 import '../dialogs/batch_dialogs.dart';
 import '../dialogs/editor_dialogs.dart';
@@ -223,13 +222,7 @@ class MobileEditorShell extends StatelessWidget {
       if (!shareDir.existsSync()) shareDir.createSync(recursive: true);
       final safeStem = ctrl.fileStem.isEmpty ? 'document' : ctrl.fileStem;
       final outPath = p.join(shareDir.path, '$safeStem.pdf');
-      final res = await PdfEngineService.saveWithAnnotations(
-        sourcePath: ctrl.activeRenderPath!,
-        targetPath: outPath,
-        annotations: ctrl.annotations,
-        password: ctrl.password,
-        resolvedImages: ctrl.imageBytesCache,
-      );
+      final res = await ctrl.writeCurrentPdf(outPath);
       if (!res.ok) {
         ctrl.showToast(res.error ?? '生成分享文件失败', isError: true);
         return;

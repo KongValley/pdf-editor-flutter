@@ -185,7 +185,11 @@ class PdfOutlineService {
     for (final n in nodes)
       {
         'title': n.title,
-        if (n.dest != null) 'pageNumber': n.dest!.pageNumber,
+        if (n.dest != null) ...{
+          'pageNumber': n.dest!.pageNumber,
+          'command': n.dest!.command.name,
+          'params': n.dest!.params,
+        },
         if (n.children.isNotEmpty) 'children': outlinesToJson(n.children),
       },
   ];
@@ -197,12 +201,21 @@ class PdfOutlineService {
       if (item is! Map) continue;
       final title = item['title'] as String? ?? '';
       final pageNum = (item['pageNumber'] as num?)?.toInt();
+      final command = item['command'];
+      final params = item['params'];
+      final dest = command is String
+          ? PdfDest(
+              pageNum ?? 1,
+              PdfDestCommand.parse(command),
+              params is List
+                  ? [for (final v in params) v is num ? v.toDouble() : null]
+                  : null,
+            )
+          : PdfDest(pageNum ?? 1, PdfDestCommand.xyz, const [0, 792, 0]);
       out.add(
         PdfOutlineNode(
           title: title,
-          dest: pageNum != null && pageNum >= 1
-              ? PdfDest(pageNum, PdfDestCommand.xyz, const [0, 792, 0])
-              : null,
+          dest: pageNum != null && pageNum >= 1 ? dest : null,
           children: outlinesFromJson(item['children']),
         ),
       );
@@ -292,10 +305,13 @@ class PdfOutlineService {
         );
       }
       final tmpOut = '${msg.targetPath}.outlines.tmp';
-      File(tmpOut).writeAsBytesSync(res.bytes!, flush: true);
-      final target = File(msg.targetPath);
-      if (target.existsSync()) target.deleteSync();
-      File(tmpOut).renameSync(msg.targetPath);
+      final staged = File(tmpOut);
+      try {
+        staged.writeAsBytesSync(res.bytes!, flush: true);
+        staged.renameSync(msg.targetPath);
+      } finally {
+        if (staged.existsSync()) staged.deleteSync();
+      }
       return const PdfOpSaveResult(ok: true);
     } catch (e) {
       return PdfOpSaveResult(ok: false, error: '写入大纲失败：$e');
@@ -597,6 +613,13 @@ class PdfOutlineService {
         '/FitH ${p[0]?.toStringAsFixed(2) ?? "null"}',
       PdfDestCommand.fitV when p != null && p.isNotEmpty =>
         '/FitV ${p[0]?.toStringAsFixed(2) ?? "null"}',
+        PdfDestCommand.fitR when p != null && p.length >= 4 =>
+          '/FitR ${p.take(4).map((v) => v?.toStringAsFixed(2) ?? "0").join(" ")}',
+        PdfDestCommand.fitB => '/FitB',
+        PdfDestCommand.fitBH when p != null && p.isNotEmpty =>
+          '/FitBH ${p[0]?.toStringAsFixed(2) ?? "null"}',
+        PdfDestCommand.fitBV when p != null && p.isNotEmpty =>
+          '/FitBV ${p[0]?.toStringAsFixed(2) ?? "null"}',
       _ => '/Fit',
     };
   }

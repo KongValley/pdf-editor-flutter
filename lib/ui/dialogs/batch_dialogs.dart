@@ -67,19 +67,7 @@ Future<void> showMergeDialog(
       );
       if (choice == UnsavedChangesChoice.cancel) return;
       if (choice == UnsavedChangesChoice.save) {
-        final bool saved;
-        if (controller.isOfdSource) {
-          final outPath = await NativeBridge.pickSaveFile(
-            dialogTitle: '另存为 PDF',
-            fileName: '${controller.fileStem}.pdf',
-            filterLabel: 'PDF 文档 (*.pdf)',
-            ext: 'pdf',
-          );
-          if (outPath == null || outPath.trim().isEmpty) return;
-          saved = await controller.saveDocument(saveAsPath: outPath);
-        } else {
-          saved = await controller.saveDocument();
-        }
+        final saved = await controller.saveFromUi();
         if (!saved) return;
       }
     }
@@ -1209,8 +1197,13 @@ Future<void> showSplitDialog(
                                   isCancelled: () => cancelled,
                                 );
                                 if (ctx.mounted) Navigator.of(ctx).pop();
-                                await PlatformFileService.commitSavedDirectory(
-                                    outputDir);
+                                if (!await PlatformFileService.commitSavedDirectory(
+                                    outputDir)) {
+                                  const error = '写入拆分文件失败，请检查目录权限和剩余空间';
+                                  controller.addProblem('拆分', error);
+                                  controller.showToast(error, isError: true);
+                                  return;
+                                }
                                 final firstOut = outcomes
                                     .expand((o) => o.outputs)
                                     .firstOrNull;
@@ -1535,8 +1528,8 @@ Future<void> showImageToPdfDialog(
   EditorController controller, {
   List<String> initialPaths = const [],
 }) async {
+  controller.flushPendingInlineEdits();
   if (controller.hasDocument && controller.dirty) {
-    controller.flushPendingInlineEdits();
     final choice = await showUnsavedChangesDialog(
       context,
       title: '图片转 PDF 前确认',
@@ -1548,7 +1541,7 @@ Future<void> showImageToPdfDialog(
     );
     if (choice == UnsavedChangesChoice.cancel) return;
     if (choice == UnsavedChangesChoice.save) {
-      final saved = await controller.saveDocument();
+      final saved = await controller.saveFromUi();
       if (!saved) return;
     }
     if (!context.mounted) return;

@@ -430,6 +430,14 @@ class PdfWorkspaceViewState extends State<PdfWorkspaceView> {
       );
     }
 
+    final renderPath = ctrl.activeRenderPath!;
+    final revision = ctrl.viewerRevision;
+    final password = ctrl.password;
+    bool isCurrentViewer() => mounted &&
+        !ctrl.suspendViewer &&
+        ctrl.activeRenderPath == renderPath &&
+        ctrl.viewerRevision == revision;
+
     final layoutStrategy = ctrl.viewMode == ReadingViewMode.twoPage
         ? const FacingPagesLayout(
             coverPage: false,
@@ -506,14 +514,12 @@ class PdfWorkspaceViewState extends State<PdfWorkspaceView> {
                   child: KeyedSubtree(
                     key: _viewerKey,
                     child: PdfViewer.file(
-                      ctrl.activeRenderPath!,
-                      key: ValueKey(
-                        'viewer_${ctrl.activeRenderPath}_${ctrl.viewerRevision}',
-                      ),
+                      renderPath,
+                      key: ValueKey('viewer_${renderPath}_$revision'),
                       controller: ctrl.viewerController,
                       fontManager: PdfFontFallbackService.fontManager,
                       initialPageNumber: ctrl.currentPage,
-                      passwordProvider: () => ctrl.password,
+                      passwordProvider: () => password,
                       params: PdfViewerParams(
                         backgroundColor: c.canvasBg,
                         layoutStrategy: layoutStrategy,
@@ -548,12 +554,17 @@ class PdfWorkspaceViewState extends State<PdfWorkspaceView> {
                         pagePaintCallbacks: [
                           ctrl.textSearcher.pageTextMatchPaintCallback,
                         ],
-                        onDocumentChanged: ctrl.onViewerDocumentChanged,
-                        onPageChanged: ctrl.onViewerPageChanged,
+                        onDocumentChanged: (doc) {
+                          if (isCurrentViewer()) ctrl.onViewerDocumentChanged(doc);
+                        },
+                        onPageChanged: (page) {
+                          if (isCurrentViewer()) ctrl.onViewerPageChanged(page);
+                        },
                         onInteractionUpdate: (_) =>
                             _onViewerMatrixChanged(fromUserGesture: true),
                         onAnimationEnd: _onViewerMatrixChanged,
                         onViewerReady: (_, _) {
+                          if (!isCurrentViewer()) return;
                           ctrl.onViewerReady();
                           _onViewerMatrixChanged();
                         },

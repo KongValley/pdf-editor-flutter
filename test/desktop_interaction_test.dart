@@ -30,6 +30,49 @@ EditorController _makeTestDocController() {
 }
 
 void main() {
+  testWidgets('Closing a tab commits pending inline text before checking changes',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final ctrl = _makeTestDocController();
+    addTearDown(ctrl.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.build(false),
+        home: PdfEditorShell(controller: ctrl),
+      ),
+    );
+    void commitText() {
+      ctrl.unregisterInlineCommitHook(commitText);
+      ctrl.addAnnotation(const PdfAnnotationItem(
+        id: 'inline',
+        kind: AnnotationKind.text,
+        page: 0,
+        bbox: PdfRectBox(10, 10, 100, 25),
+        color: '#000000',
+        opacity: 1,
+        createdAt: 1,
+        text: 'pending',
+      ));
+    }
+
+    ctrl.registerInlineCommitHook(commitText);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyW);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('保存并继续'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(ctrl.hasDocument, isTrue);
+    expect(ctrl.annotations.single.text, 'pending');
+    expect(ctrl.dirty, isTrue);
+  });
+
   testWidgets(
       'DesktopHoverContainer supports Tab focus, focus ring, and Enter/Space activation',
       (WidgetTester tester) async {

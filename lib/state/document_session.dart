@@ -119,6 +119,7 @@ class _DocumentSession {
   bool hasCustomOutlines = false;
   final List<int> backHistory = [];
   final List<int> forwardHistory = [];
+  Timer? historyDebounce;
 
   String searchQuery = '';
   int searchMatchesCount = 0;
